@@ -2,10 +2,13 @@
 #define CELLULAR_DISCOVERY_DAEMON_H
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sqlite3.h>
+#include "rf_source.h"
+#include "nr_scanner.h"
 
 #define CD_DEFAULT_PORT        8080
 #define CD_DEFAULT_WWW_DIR     "./www"
@@ -13,7 +16,12 @@
 #define CD_DEFAULT_GPS_DEV     "/dev/ttyAMA0"
 #define CD_DEFAULT_GPS_BAUD    0       /* 0 = auto-probe 9600, 115200, 38400, 57600 */
 #define CD_DEFAULT_SDR_BIN     "srsran_cell_search"
+#define CD_DEFAULT_SDR_GAIN_DB 45.0    /* numeric RF gain (dB) required by srsRAN_4G cell_search -g */
+#define CD_DEFAULT_SCAN_FRAMES 200     /* bounded frames per EARFCN slice for Pi Zero responsiveness */
+#define CD_EARFCN_WINDOW_STEP  50      /* scan wide bands in bounded slices to avoid 25s watchdog timeouts */
 #define CD_MAX_BODY_BYTES      (512 * 1024) /* 512 KB cap for Pi Zero 512MB safety */
+#define CD_MAX_MISSION_LOGS    2000    /* cap rows per mission to protect Pi Zero SD card */
+#define CD_WAL_CHECKPOINT_SEC  60      /* passive WAL checkpoint cadence */
 #define CD_EARTH_RADIUS_M      6371000.0
 #define CD_DEFAULT_SAMPLE_RATE 1920000 /* 1.92 MSPS: exact 128-FFT LTE centering over 6 PRBs */
 #define CD_SIB1_BURST_RATE     2400000 /* 2.40 MSPS: opportunistic SIB1 burst if USB allows */
@@ -21,7 +29,7 @@
 
 /* ---------------- Data Structures ---------------- */
 
-typedef struct {
+typedef struct GpsTelemetry {
     char serial_port[64];
     int baud_rate;
     char fix_type[16];     /* "NO FIX", "2D FIX", "3D FIX" */
@@ -85,12 +93,24 @@ typedef struct {
     char gps_dev[64];
     int gps_baud;          /* 0 = auto-probe */
     char sdr_bin[128];
+    RfSourceMode rf_mode;  /* auto (HackRF > RTL-SDR), hackrf, or rtlsdr */
+    char sdr_device[32];   /* optional explicit srsRAN -d driver override */
+    char sdr_args[128];    /* optional explicit srsRAN -a args override */
+    double sdr_gain_db;    /* explicit gain in dB when has_gain_override=true */
+    bool has_gain_override;
+    int scan_frames;       /* -n frame count per EARFCN slice */
     int http_port;
     int ppm_correction;
     bool enable_sib1_burst;
+    /* Modular 5G NR engine configuration */
+    NrEngineMode nr_mode;   /* auto (modem > free5gran), modem, free5gran, off */
+    char nr_modem_dev[64];  /* optional explicit USB serial AT device (e.g. /dev/ttyUSB2) */
+    int nr_modem_baud;      /* AT modem baud rate (default 115200) */
+    char nr_sdr_bin[128];   /* optional free5GRAN binary name/path */
+    char nr_cfg_path[256];  /* optional free5GRAN libconfig file path (-C) */
 } DaemonConfig;
 
-typedef struct {
+typedef struct MissionRow {
     int id;
     char name[128];
     char description[512];
@@ -101,7 +121,7 @@ typedef struct {
     char drone_name[64];
 } MissionRow;
 
-typedef struct {
+typedef struct TowerRow {
     int id;
     int mission_id;
     char tower_id[64];
@@ -114,7 +134,7 @@ typedef struct {
     char status[24];
 } TowerRow;
 
-typedef struct {
+typedef struct BandRow {
     int id;
     char rat[8];           /* "LTE" or "NR" */
     char band_name[16];
@@ -151,8 +171,8 @@ typedef struct {
     double distance_to_tower_m;
 } ScanInsert;
 
-typedef struct {
-    volatile int running;
+typedef struct AppState {
+    atomic_int running;
     DaemonConfig cfg;
 
     sqlite3 *db;
@@ -161,6 +181,7 @@ typedef struct {
     pthread_mutex_t state_lock;
     GpsTelemetry gps;
     SdrTelemetry sdr;
+    NrTelemetry nr;
     PiHealthTelemetry pi;
     GeofenceState geofence;
 
@@ -206,6 +227,7 @@ int db_get_enabled_bands(AppState *app, const char *rat, BandRow **out_rows, siz
 int db_insert_scan(AppState *app, const ScanInsert *scan);
 int db_lookup_operator_name(AppState *app, const char *mcc, const char *mnc, char *out_name, size_t out_cap);
 int db_mark_tower_status(AppState *app, int mission_id, const char *tower_id, const char *status);
+void db_checkpoint_wal(AppState *app);
 
 /* JSON query builders */
 void db_status_to_json(AppState *app, StrBuf *sb);
@@ -235,6 +257,7 @@ int db_add_operator(AppState *app, const char *name, const char *short_name,
                     const char *mcc, const char *mnc, const char *color,
                     const char *logo_url, const char *bands_json, bool active,
                     StrBuf *out_json);
+int db_seed_regulatory_defaults(AppState *app, StrBuf *out_json);
 
 /* ---------------- Threads ---------------- */
 

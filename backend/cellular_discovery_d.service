@@ -5,7 +5,8 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/cellular-discovery
-ExecStart=/opt/cellular-discovery/cellular_discovery_d -p 8080 -w /opt/cellular-discovery/www -d /opt/cellular-discovery/data/cellular_discovery.db -g /dev/ttyAMA0 -b 0 -s srsran_cell_search -P 2
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+ExecStart=/opt/cellular-discovery/cellular_discovery_d -p 8080 -w /opt/cellular-discovery/www -d /opt/cellular-discovery/data/cellular_discovery.db -g /dev/ttyAMA0 -b 0 -s srsran_cell_search -M auto -R auto -N 200 -P 2
 Restart=always
 RestartSec=3
 MemoryMax=180M
@@ -14,6 +15,9 @@ SupplementaryGroups=dialout plugdev
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/opt/cellular-discovery/data
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cellular_discovery_d
 
 [Install]
 WantedBy=multi-user.target

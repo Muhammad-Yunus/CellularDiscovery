@@ -156,6 +156,18 @@ export const api = {
     });
   },
 
+  /** POST /api/registry/seed — idempotently inserts Indonesian MCC 510 operators & 3GPP/Kominfo bands */
+  seedRegistryDefaults(): Promise<{
+    seeded: boolean;
+    inserted: number;
+    operators_count: number;
+    bands_count: number;
+  }> {
+    return fetchJson('/api/registry/seed', {
+      method: 'POST',
+    });
+  },
+
   /** GET /api/stream (SSE live hardware telemetry pushed every 1s by cellular_discovery_d) */
   subscribeTelemetry(
     onData: (status: SystemStatus) => void,

@@ -1,6 +1,7 @@
 #include "daemon.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,7 +53,12 @@ int db_open_and_init(AppState *app) {
     if (sqlite3_open_v2(app->cfg.db_path, &app->db,
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
                         NULL) != SQLITE_OK) {
-        fprintf(stderr, "[db] Failed to open %s: %s\n", app->cfg.db_path, sqlite3_errmsg(app->db));
+        fprintf(stderr, "[db] Failed to open %s: %s\n",
+                app->cfg.db_path, app->db ? sqlite3_errmsg(app->db) : "out of memory");
+        if (app->db) {
+            sqlite3_close(app->db);
+            app->db = NULL;
+        }
         pthread_mutex_unlock(&app->db_lock);
         return -1;
     }
@@ -61,6 +67,8 @@ int db_open_and_init(AppState *app) {
     exec_sql_static(app->db, "PRAGMA journal_mode=WAL;");
     exec_sql_static(app->db, "PRAGMA synchronous=NORMAL;");
     exec_sql_static(app->db, "PRAGMA foreign_keys=ON;");
+    exec_sql_static(app->db, "PRAGMA cache_size=-4000;");          /* 4 MB cap for 512 MB Pi Zero */
+    exec_sql_static(app->db, "PRAGMA journal_size_limit=8388608;"); /* 8 MB WAL cap for SD safety */
 
     const char *schema_sql =
         "CREATE TABLE IF NOT EXISTS missions ("
@@ -152,6 +160,8 @@ int db_open_and_init(AppState *app) {
         ");";
 
     if (exec_sql_static(app->db, schema_sql) != SQLITE_OK) {
+        sqlite3_close(app->db);
+        app->db = NULL;
         pthread_mutex_unlock(&app->db_lock);
         return -1;
     }
@@ -189,6 +199,23 @@ int db_log_event(AppState *app, int mission_id, const char *level, const char *s
         sqlite3_bind_text(stmt, 5, now, -1, SQLITE_TRANSIENT);
         rc = sqlite3_step(stmt);
         sqlite3_finalize(stmt);
+    }
+    /* Bound log growth per mission so long drone flights cannot fill Pi Zero SD card */
+    if (rc == SQLITE_DONE) {
+        sqlite3_stmt *ps = NULL;
+        const char *prune_sql =
+            "DELETE FROM mission_logs WHERE mission_id = ? AND id NOT IN ("
+            "  SELECT id FROM mission_logs WHERE mission_id = ? ORDER BY id DESC LIMIT ?"
+            ");";
+        if (sqlite3_prepare_v2(app->db, prune_sql, -1, &ps, NULL) == SQLITE_OK) {
+            sqlite3_bind_int(ps, 1, mission_id);
+            sqlite3_bind_int(ps, 2, mission_id);
+            sqlite3_bind_int(ps, 3, CD_MAX_MISSION_LOGS);
+            sqlite3_step(ps);
+            sqlite3_finalize(ps);
+        }
+    } else {
+        fprintf(stderr, "[db] Failed to insert mission_log: %s\n", sqlite3_errmsg(app->db));
     }
     pthread_mutex_unlock(&app->db_lock);
     return rc == SQLITE_DONE ? 0 : -1;
@@ -233,13 +260,17 @@ int db_get_mission_towers_array(AppState *app, int mission_id, TowerRow **out_ro
     const char *sql =
         "SELECT id, mission_id, tower_id, tower_name, lat, lon, height_m, ring_notes, sequence_order, status "
         "FROM towers WHERE mission_id = ? ORDER BY sequence_order ASC, id ASC;";
+    bool oom = false;
     if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_int(stmt, 1, mission_id);
         while (sqlite3_step(stmt) == SQLITE_ROW) {
             if (len == cap) {
                 size_t ncap = cap ? cap * 2 : 8;
                 TowerRow *tmp = (TowerRow *)realloc(arr, ncap * sizeof(TowerRow));
-                if (!tmp) break;
+                if (!tmp) {
+                    oom = true;
+                    break;
+                }
                 arr = tmp;
                 cap = ncap;
             }
@@ -262,7 +293,7 @@ int db_get_mission_towers_array(AppState *app, int mission_id, TowerRow **out_ro
 
     *out_rows = arr;
     *out_count = len;
-    return 0;
+    return oom ? -1 : 0;
 }
 
 int db_get_enabled_bands(AppState *app, const char *rat, BandRow **out_rows, size_t *out_count) {
@@ -278,13 +309,17 @@ int db_get_enabled_bands(AppState *app, const char *rat, BandRow **out_rows, siz
           "FROM bands_master WHERE enabled = 1 AND rat = ? ORDER BY id ASC;"
         : "SELECT id, rat, band_name, dl_freq_mhz, earfcn_start, earfcn_end, bandwidth_mhz, mcc, mnc, operator_name, enabled "
           "FROM bands_master WHERE enabled = 1 ORDER BY id ASC;";
+    bool oom = false;
     if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
         if (rat) sqlite3_bind_text(stmt, 1, rat, -1, SQLITE_TRANSIENT);
         while (sqlite3_step(stmt) == SQLITE_ROW) {
             if (len == cap) {
                 size_t ncap = cap ? cap * 2 : 8;
                 BandRow *tmp = (BandRow *)realloc(arr, ncap * sizeof(BandRow));
-                if (!tmp) break;
+                if (!tmp) {
+                    oom = true;
+                    break;
+                }
                 arr = tmp;
                 cap = ncap;
             }
@@ -308,7 +343,7 @@ int db_get_enabled_bands(AppState *app, const char *rat, BandRow **out_rows, siz
 
     *out_rows = arr;
     *out_count = len;
-    return 0;
+    return oom ? -1 : 0;
 }
 
 int db_lookup_operator_name(AppState *app, const char *mcc, const char *mnc, char *out_name, size_t out_cap) {
@@ -362,7 +397,14 @@ int db_insert_scan(AppState *app, const ScanInsert *s) {
         sqlite3_bind_double(stmt, 19, s->altitude_m);
         sqlite3_bind_double(stmt, 20, s->distance_to_tower_m);
         rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE) {
+            fprintf(stderr, "[db] WARN: db_insert_scan step failed: %s\n", sqlite3_errmsg(app->db));
+            fflush(stderr);
+        }
         sqlite3_finalize(stmt);
+    } else {
+        fprintf(stderr, "[db] WARN: db_insert_scan prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
     pthread_mutex_unlock(&app->db_lock);
     return rc == SQLITE_DONE ? 0 : -1;
@@ -384,11 +426,21 @@ int db_mark_tower_status(AppState *app, int mission_id, const char *tower_id, co
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
+void db_checkpoint_wal(AppState *app) {
+    pthread_mutex_lock(&app->db_lock);
+    if (app->db) {
+        int log_frames = 0, ckpt_frames = 0;
+        sqlite3_wal_checkpoint_v2(app->db, NULL, SQLITE_CHECKPOINT_PASSIVE, &log_frames, &ckpt_frames);
+    }
+    pthread_mutex_unlock(&app->db_lock);
+}
+
 /* ---------------- JSON Serializers ---------------- */
 
 void db_status_to_json(AppState *app, StrBuf *sb) {
     GpsTelemetry gps;
     SdrTelemetry sdr;
+    NrTelemetry nr;
     PiHealthTelemetry pi;
     GeofenceState gf;
     char now[32];
@@ -396,6 +448,7 @@ void db_status_to_json(AppState *app, StrBuf *sb) {
     pthread_mutex_lock(&app->state_lock);
     gps = app->gps;
     sdr = app->sdr;
+    nr = app->nr;
     pi = app->pi;
     gf = app->geofence;
     pthread_mutex_unlock(&app->state_lock);
@@ -431,7 +484,20 @@ void db_status_to_json(AppState *app, StrBuf *sb) {
     sb_append_json_str(sb, sdr.last_decoded_cell);
     sb_append(sb, ",\"usb_bus\":");
     sb_append_json_str(sb, sdr.usb_bus);
-    sb_appendf(sb, ",\"ppm_correction\":%d},\"pi\":{\"hostname\":", sdr.ppm_correction);
+    sb_appendf(sb, ",\"ppm_correction\":%d},\"nr\":{\"available\":%s,\"engine\":",
+               sdr.ppm_correction, nr.available ? "true" : "false");
+    sb_append_json_str(sb, nr.engine[0] ? nr.engine : "none");
+    sb_append(sb, ",\"device_name\":");
+    sb_append_json_str(sb, nr.device_name);
+    sb_append(sb, ",\"transport\":");
+    sb_append_json_str(sb, nr.transport);
+    sb_append(sb, ",\"mode\":");
+    sb_append_json_str(sb, nr.mode[0] ? nr.mode : "auto");
+    sb_append(sb, ",\"state\":");
+    sb_append_json_str(sb, nr.state[0] ? nr.state : "IDLE");
+    sb_append(sb, ",\"last_decoded_cell\":");
+    sb_append_json_str(sb, nr.last_decoded_cell);
+    sb_append(sb, "},\"pi\":{\"hostname\":");
     sb_append_json_str(sb, pi.hostname);
     sb_append(sb, ",\"daemon_name\":");
     sb_append_json_str(sb, pi.daemon_name);
@@ -533,6 +599,11 @@ void db_route_to_json(AppState *app, int mission_id, double start_lat, double st
     db_get_mission_towers_array(app, mission_id, &rows, &count);
 
     bool *visited = count ? (bool *)calloc(count, sizeof(bool)) : NULL;
+    if (count > 0 && !visited) {
+        free(rows);
+        sb_append(sb, "[]");
+        return;
+    }
     double cur_lat = start_lat;
     double cur_lon = start_lon;
     double cumulative = 0.0;
@@ -617,9 +688,18 @@ void db_scans_to_json(AppState *app, const char *mission_id_str, const char *tow
     bool use_tower = (tower_id && tower_id[0] && strcmp(tower_id, "all") != 0);
     bool use_rat = (rat && rat[0] && strcmp(rat, "ALL") != 0);
     bool use_search = (search && search[0]);
-    char like_pat[192] = {0};
+    char like_pat[256] = {0};
     if (use_search) {
-        snprintf(like_pat, sizeof(like_pat), "%%%s%%", search);
+        size_t j = 0;
+        like_pat[j++] = '%';
+        for (size_t i = 0; search[i] && j + 3 < sizeof(like_pat); ++i) {
+            if (search[i] == '%' || search[i] == '_' || search[i] == '\\') {
+                like_pat[j++] = '\\';
+            }
+            like_pat[j++] = search[i];
+        }
+        like_pat[j++] = '%';
+        like_pat[j] = '\0';
     }
     int days_back = 0;
     if (date_range) {
@@ -640,7 +720,7 @@ void db_scans_to_json(AppState *app, const char *mission_id_str, const char *tow
         "AND (?1 = 0 OR mission_id = ?1) "
         "AND (?2 = 0 OR tower_id = ?3) "
         "AND (?4 = 0 OR rat = ?5) "
-        "AND (?6 = 0 OR (mno LIKE ?7 OR (mcc || '-' || mnc) LIKE ?7 OR tower_id LIKE ?7 OR cell_id LIKE ?7 OR band LIKE ?7)) "
+        "AND (?6 = 0 OR (mno LIKE ?7 ESCAPE '\\' OR (mcc || '-' || mnc) LIKE ?7 ESCAPE '\\' OR tower_id LIKE ?7 ESCAPE '\\' OR cell_id LIKE ?7 ESCAPE '\\' OR band LIKE ?7 ESCAPE '\\')) "
         "AND (?8 = 0 OR timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?9)) "
         "ORDER BY timestamp_utc DESC, id DESC LIMIT 1000;";
 
@@ -772,6 +852,7 @@ void db_operators_to_json(AppState *app, StrBuf *sb) {
 
 int db_create_mission(AppState *app, const char *name, const char *desc, double radius_m, StrBuf *out_json) {
     if (!name || !name[0]) return -1;
+    if (!isfinite(radius_m)) radius_m = 30.0;
     if (radius_m < 5.0) radius_m = 5.0;
     if (radius_m > 500.0) radius_m = 500.0;
     char now[32];
@@ -818,6 +899,7 @@ int db_update_mission(AppState *app, int id, const char *name, bool has_name,
     char now[32];
     utc_now_iso8601(now, sizeof(now));
     if (has_radius) {
+        if (!isfinite(radius_m)) radius_m = 30.0;
         if (radius_m < 5.0) radius_m = 5.0;
         if (radius_m > 500.0) radius_m = 500.0;
     }
@@ -935,6 +1017,10 @@ int db_control_mission(AppState *app, int id, const char *action, StrBuf *out_js
 int db_add_tower(AppState *app, int mission_id, const char *tower_id, const char *tower_name,
                  double lat, double lon, double height_m, const char *ring_notes, StrBuf *out_json) {
     if (mission_id <= 0 || !tower_id || !tower_id[0] || !tower_name || !tower_name[0]) return -1;
+    if (!isfinite(lat) || !isfinite(lon) || lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+        return -1;
+    }
+    if (!isfinite(height_m) || height_m <= 0.0) height_m = 35.0;
     char tid_upper[64];
     size_t i = 0;
     for (; tower_id[i] && i + 1 < sizeof(tid_upper); ++i) {
@@ -1034,6 +1120,8 @@ int db_add_band(AppState *app, const char *rat, const char *band_name, double dl
                 const char *mcc, const char *mnc, const char *operator_name,
                 bool enabled, StrBuf *out_json) {
     if (!band_name || !band_name[0]) return -1;
+    if (!isfinite(dl_freq_mhz) || dl_freq_mhz <= 0.0) return -1;
+    if (earfcn_start < 0 || earfcn_end < earfcn_start) return -1;
     const char *safe_rat = (rat && strcmp(rat, "NR") == 0) ? "NR" : "LTE";
     int new_id = -1;
 
@@ -1077,11 +1165,20 @@ int db_add_band(AppState *app, const char *rat, const char *band_name, double dl
     return -1;
 }
 
+static bool is_digits_len(const char *s, size_t min_len, size_t max_len) {
+    if (!s) return false;
+    size_t n = 0;
+    for (; s[n]; ++n) {
+        if (!isdigit((unsigned char)s[n])) return false;
+    }
+    return n >= min_len && n <= max_len;
+}
+
 int db_add_operator(AppState *app, const char *name, const char *short_name,
                     const char *mcc, const char *mnc, const char *color,
                     const char *logo_url, const char *bands_json, bool active,
                     StrBuf *out_json) {
-    if (!name || !name[0] || !mcc || !mcc[0] || !mnc || !mnc[0]) return -1;
+    if (!name || !name[0] || !is_digits_len(mcc, 3, 3) || !is_digits_len(mnc, 2, 3)) return -1;
     const char *safe_bands = (bands_json && bands_json[0] == '[') ? bands_json : "[\"B3\"]";
     int new_id = -1;
 
@@ -1129,4 +1226,38 @@ int db_add_operator(AppState *app, const char *name, const char *short_name,
         return 0;
     }
     return -1;
+}
+
+int db_seed_regulatory_defaults(AppState *app, StrBuf *out_json) {
+    int op_total = 0;
+    int band_total = 0;
+
+    pthread_mutex_lock(&app->db_lock);
+    if (!app->db) {
+        pthread_mutex_unlock(&app->db_lock);
+        return -1;
+    }
+
+    int before = sqlite3_total_changes(app->db);
+    seed_regulatory_master_if_empty(app->db);
+    int after = sqlite3_total_changes(app->db);
+    int total_inserted = (after >= before) ? (after - before) : 0;
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(app->db, "SELECT COUNT(*) FROM operators_master;", -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) op_total = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    if (sqlite3_prepare_v2(app->db, "SELECT COUNT(*) FROM bands_master;", -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) band_total = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&app->db_lock);
+
+    if (out_json) {
+        sb_appendf(out_json,
+                   "{\"seeded\":true,\"inserted\":%d,\"operators_count\":%d,\"bands_count\":%d}",
+                   total_inserted, op_total, band_total);
+    }
+    return 0;
 }

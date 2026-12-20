@@ -1,0 +1,351 @@
+name: Build & Package Cellular Discovery
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional version label (defaults to tag or short SHA)"
+        required: false
+        type: string
+      skip_arm_docker:
+        description: "Skip QEMU Docker ARM builds (amd64 + on-device Pi build only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cellular-discovery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resolve-meta:
+    name: Resolve Version Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+    steps:
+      - name: Compute release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.release_version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${SHA::7}"
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VER="$INPUT_VERSION"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            VER="$REF_NAME"
+          else
+            VER="dev-${SHORT_SHA}"
+          fi
+          # Sanitize version string for safe filenames
+          VER="$(printf '%s' "$VER" | tr -c 'A-Za-z0-9._-' '-')"
+          VER="${VER%-}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Resolved version: ${VER}"
+
+  build-frontend:
+    name: Build React Frontend (www)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        run: |
+          set -euo pipefail
+          if [[ -f package-lock.json ]]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Type-check frontend (npm run lint)
+        run: npm run lint
+
+      - name: Build production bundle (npm run build)
+        run: npm run build
+
+      - name: Verify frontend bundle & operator logos
+        run: |
+          set -euo pipefail
+          test -f dist/index.html || { echo "::error::dist/index.html missing"; exit 1; }
+          for logo in \
+            logo_telkomsel_86fc195f.png \
+            logo_indosat_21e8f26a.png \
+            logo_xl_ab26eb22.png \
+            logo_smartfrend_4964fdc1.png \
+            logo_tri_e41bf844.png \
+            logo_axis_b5af49b8.png; do
+            test -f "dist/assets/aistudio/${logo}" || { echo "::error::Missing operator logo: ${logo}"; exit 1; }
+          done
+          echo "Frontend build verified ($(du -sh dist | awk '{print $1}'))"
+
+      - name: Upload frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  build-backend-amd64:
+    name: Build Pure C Backend (linux-amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install C build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libmicrohttpd-dev \
+            libsqlite3-dev \
+            librtlsdr-dev
+
+      - name: Compile cellular_discovery_d (strict warnings)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          make clean
+          make
+          chmod +x cellular_discovery_d
+          file cellular_discovery_d
+          ldd cellular_discovery_d
+          ./cellular_discovery_d -h || true
+
+      - name: Upload linux-amd64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-linux-amd64
+          path: backend/cellular_discovery_d
+          retention-days: 7
+          if-no-files-found: error
+
+  build-backend-arm:
+    name: Build Pure C Backend (ARM via Debian Bookworm)
+    if: ${{ inputs.skip_arm_docker != true }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-arm64
+            platform: linux/arm64
+          - arch: linux-armv7l
+            platform: linux/arm/v7
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU emulation
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64,arm
+
+      - name: Compile cellular_discovery_d for ${{ matrix.arch }} (Debian Bookworm ABI)
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          DOCKER_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p "out/${TARGET_ARCH}"
+          docker run --rm \
+            --platform "${DOCKER_PLATFORM}" \
+            -v "${PWD}/backend:/src:ro" \
+            -v "${PWD}/out/${TARGET_ARCH}:/out" \
+            debian:bookworm-slim \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential \
+                pkg-config \
+                libmicrohttpd-dev \
+                libsqlite3-dev \
+                librtlsdr-dev
+              cp -r /src /tmp/build
+              cd /tmp/build
+              make clean
+              make
+              chmod +x cellular_discovery_d
+              ./cellular_discovery_d -h || true
+              ldd cellular_discovery_d
+              cp cellular_discovery_d /out/cellular_discovery_d
+            '
+          ls -lh "out/${TARGET_ARCH}/cellular_discovery_d"
+
+      - name: Upload ${{ matrix.arch }} binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-${{ matrix.arch }}
+          path: out/${{ matrix.arch }}/cellular_discovery_d
+          retention-days: 7
+          if-no-files-found: error
+
+  package-release:
+    name: Package Self-Contained ZIP Bundle
+    needs: [resolve-meta, build-frontend, build-backend-amd64, build-backend-arm]
+    if: ${{ !cancelled() && needs.resolve-meta.result == 'success' && needs.build-frontend.result == 'success' && needs.build-backend-amd64.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download frontend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: stage/www
+
+      - name: Download linux-amd64 backend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-linux-amd64
+          path: stage/bin/linux-amd64
+
+      - name: Download ARM backend artifacts (if built)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: backend-linux-arm*
+          path: stage/bin
+          merge-multiple: false
+        continue-on-error: true
+
+      - name: Validate scripts & assemble ZIP bundle
+        env:
+          VERSION: ${{ needs.resolve-meta.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="cellular-discovery-${VERSION}"
+          BUNDLE_DIR="dist-bundle/${BUNDLE_NAME}"
+
+          mkdir -p "${BUNDLE_DIR}/www" "${BUNDLE_DIR}/bin" "${BUNDLE_DIR}/backend" "${BUNDLE_DIR}/scripts"
+
+          # 1. Copy compiled React frontend
+          cp -r stage/www/* "${BUNDLE_DIR}/www/"
+
+          # 2. Copy prebuilt native binaries (normalize artifact folder names)
+          if [[ -f stage/bin/linux-amd64/cellular_discovery_d ]]; then
+            mkdir -p "${BUNDLE_DIR}/bin/linux-amd64"
+            cp stage/bin/linux-amd64/cellular_discovery_d "${BUNDLE_DIR}/bin/linux-amd64/"
+            chmod 0755 "${BUNDLE_DIR}/bin/linux-amd64/cellular_discovery_d"
+          fi
+          for arch in linux-arm64 linux-armv7l; do
+            SRC_BIN="stage/bin/backend-${arch}/cellular_discovery_d"
+            if [[ -f "$SRC_BIN" ]]; then
+              mkdir -p "${BUNDLE_DIR}/bin/${arch}"
+              cp "$SRC_BIN" "${BUNDLE_DIR}/bin/${arch}/cellular_discovery_d"
+              chmod 0755 "${BUNDLE_DIR}/bin/${arch}/cellular_discovery_d"
+            fi
+          done
+
+          # 3. Copy full Pure C source + Makefile + schema seed (required for Pi Zero armv6l native build)
+          cp -r backend/include backend/src backend/Makefile backend/schema_seed.sql backend/cellular_discovery_d.service backend/README.md "${BUNDLE_DIR}/backend/"
+          # Keep backend/README.md under backend/ and put comprehensive install README at bundle root
+          cp deploy/README.md "${BUNDLE_DIR}/README.md"
+
+          # 4. Copy deployment & operations scripts and syntax-check every shell script
+          cp deploy/install.sh deploy/uninstall.sh deploy/healthcheck.sh "${BUNDLE_DIR}/scripts/"
+          chmod 0755 "${BUNDLE_DIR}/scripts/"*.sh
+          for sh_file in "${BUNDLE_DIR}/scripts/"*.sh; do
+            bash -n "$sh_file"
+            echo "Shell syntax OK: $(basename "$sh_file")"
+          done
+
+          # 5. Write version & build manifest
+          {
+            echo "version=${VERSION}"
+            echo "commit=${SHA}"
+            echo "built_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "included_binaries=$(find "${BUNDLE_DIR}/bin" -name cellular_discovery_d | sed "s|${BUNDLE_DIR}/bin/||" | sort | tr '\n' ' ')"
+            echo "note=armv6l (original Raspberry Pi Zero) builds natively from backend/ source during scripts/install.sh"
+          } > "${BUNDLE_DIR}/VERSION"
+
+          # 6. Generate SHA256 checksums for all bundle files
+          (
+            cd "${BUNDLE_DIR}"
+            find . -type f ! -name 'SHA256SUMS' | sort | xargs sha256sum > SHA256SUMS
+          )
+
+          # 7. Create ZIP archive & archive checksum
+          mkdir -p release
+          (
+            cd dist-bundle
+            zip -r -9 "../release/${BUNDLE_NAME}.zip" "${BUNDLE_NAME}"
+          )
+          (
+            cd release
+            sha256sum "${BUNDLE_NAME}.zip" > "${BUNDLE_NAME}.zip.sha256"
+          )
+
+          # 8. Verify ZIP archive integrity & required structure
+          unzip -t "release/${BUNDLE_NAME}.zip" > /dev/null
+          echo "=== Release Bundle Contents Summary ==="
+          ls -lh "release/${BUNDLE_NAME}.zip"
+          cat "release/${BUNDLE_NAME}.zip.sha256"
+          cat "${BUNDLE_DIR}/VERSION"
+
+      - name: Upload ZIP release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cellular-discovery-${{ needs.resolve-meta.outputs.version }}-zip
+          path: |
+            release/*.zip
+            release/*.zip.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag push
+        if: ${{ needs.resolve-meta.outputs.is_tag == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/*.zip
+            release/*.zip.sha256
+          body: |
+            ## Cellular Discovery — Release `${{ needs.resolve-meta.outputs.version }}`
+
+            Self-contained bundle containing:
+            - Compiled React frontend (`www/`) with all 6 Indonesian operator logos
+            - Prebuilt Pure C daemon binaries (`bin/linux-amd64`, `bin/linux-arm64`, `bin/linux-armv7l` when built)
+            - Full Pure C source (`backend/`) for automatic native compile on Raspberry Pi Zero (`armv6l`)
+            - Hardened installer, uninstaller, and healthcheck scripts (`scripts/`)
+            - Comprehensive installation & troubleshooting guide (`README.md`)
+
+            ### Quick Install (Raspberry Pi OS)
+            ```bash
+            unzip cellular-discovery-${{ needs.resolve-meta.outputs.version }}.zip
+            cd cellular-discovery-${{ needs.resolve-meta.outputs.version }}
+            sudo ./scripts/install.sh
+            ```

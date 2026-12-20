@@ -41,14 +41,20 @@ static int read_cpu_pct(unsigned long long *prev_total, unsigned long long *prev
 static void read_mem_mb(int *used_mb, int *total_mb) {
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f) return;
-    char key[64];
-    unsigned long val_kb = 0;
-    unsigned long mem_total = 0, mem_avail = 0;
-    while (fscanf(f, "%63s %lu kB\n", key, &val_kb) == 2) {
-        if (strcmp(key, "MemTotal:") == 0) mem_total = val_kb;
-        else if (strcmp(key, "MemAvailable:") == 0) mem_avail = val_kb;
+    char line[160];
+    unsigned long mem_total = 0, mem_avail = 0, mem_free = 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        unsigned long val_kb = 0;
+        if (sscanf(line, "MemTotal: %lu kB", &val_kb) == 1) {
+            mem_total = val_kb;
+        } else if (sscanf(line, "MemAvailable: %lu kB", &val_kb) == 1) {
+            mem_avail = val_kb;
+        } else if (sscanf(line, "MemFree: %lu kB", &val_kb) == 1) {
+            mem_free = val_kb;
+        }
     }
     fclose(f);
+    if (mem_avail == 0) mem_avail = mem_free;
     if (mem_total > 0) {
         *total_mb = (int)(mem_total / 1024UL);
         *used_mb = (int)((mem_total > mem_avail ? mem_total - mem_avail : 0) / 1024UL);
@@ -81,12 +87,14 @@ void *health_thread_main(void *arg) {
     unsigned long long prev_total = 0, prev_idle = 0;
 
     char host[64] = "raspberrypi";
-    gethostname(host, sizeof(host) - 1);
+    if (gethostname(host, sizeof(host) - 1) == 0) {
+        host[sizeof(host) - 1] = '\0';
+    }
 
     struct utsname u;
     char kernel[64] = "Linux";
     if (uname(&u) == 0) {
-        snprintf(kernel, sizeof(kernel), "%s %s %s", u.sysname, u.release, u.machine);
+        snprintf(kernel, sizeof(kernel), "%.15s %.32s %.14s", u.sysname, u.release, u.machine);
     }
 
     pthread_mutex_lock(&app->state_lock);
@@ -95,7 +103,9 @@ void *health_thread_main(void *arg) {
     str_copy(app->pi.kernel, sizeof(app->pi.kernel), kernel);
     pthread_mutex_unlock(&app->state_lock);
 
-    while (app->running) {
+    int64_t last_ckpt_ms = monotonic_ms();
+
+    while (atomic_load(&app->running)) {
         int cpu = read_cpu_pct(&prev_total, &prev_idle);
         int ram_used = 0, ram_total = 0;
         read_mem_mb(&ram_used, &ram_total);
@@ -133,7 +143,15 @@ void *health_thread_main(void *arg) {
         app->pi.uptime_sec = uptime;
         pthread_mutex_unlock(&app->state_lock);
 
-        sleep(2);
+        int64_t now_ms = monotonic_ms();
+        if (now_ms - last_ckpt_ms >= (int64_t)CD_WAL_CHECKPOINT_SEC * 1000LL) {
+            db_checkpoint_wal(app);
+            last_ckpt_ms = now_ms;
+        }
+
+        for (int w = 0; w < 20 && atomic_load(&app->running); ++w) {
+            usleep(100000);
+        }
     }
 
     return NULL;

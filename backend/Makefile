@@ -11,7 +11,7 @@ ifeq ($(HAS_RTLSDR),1)
 endif
 
 TARGET   := cellular_discovery_d
-SRCS     := src/main.c src/json_util.c src/db.c src/gps_nmea.c src/sdr_scanner.c src/sys_health.c src/http_server.c
+SRCS     := src/main.c src/json_util.c src/db.c src/gps_nmea.c src/rf_source.c src/nr_scanner.c src/sdr_scanner.c src/sys_health.c src/http_server.c
 OBJS     := $(SRCS:.c=.o)
 
 PREFIX   ?= /opt/cellular-discovery
@@ -23,7 +23,7 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
-%.o: %.c include/daemon.h
+%.o: %.c include/daemon.h include/rf_source.h include/nr_scanner.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 install: $(TARGET)

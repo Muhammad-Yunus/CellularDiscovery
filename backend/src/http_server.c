@@ -29,6 +29,12 @@ static void add_security_headers(struct MHD_Response *resp) {
 }
 
 static enum MHD_Result send_json(struct MHD_Connection *conn, unsigned int status, const char *json, size_t len) {
+    if (!json) {
+        static const char *fallback = "{\"error\":\"Internal memory error\"}";
+        json = fallback;
+        len = strlen(fallback);
+        status = MHD_HTTP_INTERNAL_SERVER_ERROR;
+    }
     struct MHD_Response *resp = MHD_create_response_from_buffer(len, (void *)json, MHD_RESPMEM_MUST_COPY);
     if (!resp) return MHD_NO;
     MHD_add_response_header(resp, "Content-Type", "application/json; charset=utf-8");
@@ -42,9 +48,9 @@ static enum MHD_Result send_json(struct MHD_Connection *conn, unsigned int statu
 static enum MHD_Result send_json_error(struct MHD_Connection *conn, unsigned int status, const char *msg) {
     StrBuf sb;
     sb_init(&sb, 128);
-    sb_append(sb, "{\"error\":");
+    sb_append(&sb, "{\"error\":");
     sb_append_json_str(&sb, msg);
-    sb_append(sb, "}");
+    sb_append(&sb, "}");
     enum MHD_Result ret = send_json(conn, status, sb.data, sb.len);
     sb_free(&sb);
     return ret;
@@ -106,6 +112,9 @@ static enum MHD_Result serve_static_file(AppState *app, struct MHD_Connection *c
         }
     }
 
+    if (st.st_size < 0) {
+        return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Invalid asset size");
+    }
     int fd = open(resolved, O_RDONLY);
     if (fd < 0) return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Cannot read asset");
 
@@ -131,14 +140,14 @@ static enum MHD_Result serve_static_file(AppState *app, struct MHD_Connection *c
 static ssize_t sse_reader(void *cls, uint64_t pos, char *buf, size_t max) {
     (void)pos;
     SseCtx *s = (SseCtx *)cls;
-    if (!s->app->running) return MHD_CONTENT_READER_END_OF_STREAM;
+    if (!atomic_load(&s->app->running)) return MHD_CONTENT_READER_END_OF_STREAM;
 
     if (s->sent_initial) {
         /* 1-second hardware telemetry cadence, interruptible on shutdown */
-        for (int i = 0; i < 10 && s->app->running; ++i) {
+        for (int i = 0; i < 10 && atomic_load(&s->app->running); ++i) {
             usleep(100000);
         }
-        if (!s->app->running) return MHD_CONTENT_READER_END_OF_STREAM;
+        if (!atomic_load(&s->app->running)) return MHD_CONTENT_READER_END_OF_STREAM;
     }
     s->sent_initial = 1;
 
@@ -148,10 +157,14 @@ static ssize_t sse_reader(void *cls, uint64_t pos, char *buf, size_t max) {
     db_status_to_json(s->app, &sb);
     sb_append(&sb, "\n\n");
 
-    size_t to_copy = sb.len < max ? sb.len : max;
-    if (to_copy > 0 && sb.data) memcpy(buf, sb.data, to_copy);
+    if (sb.oom || !sb.data || sb.len > max) {
+        sb_free(&sb);
+        return MHD_CONTENT_READER_END_WITH_ERROR;
+    }
+    memcpy(buf, sb.data, sb.len);
+    size_t written = sb.len;
     sb_free(&sb);
-    return (ssize_t)to_copy;
+    return (ssize_t)written;
 }
 
 static void sse_free(void *cls) {
@@ -230,6 +243,28 @@ static void extract_sanitized_bands_json(const char *json, char *out, size_t out
 
 /* ---------------- REST Route Dispatcher ---------------- */
 
+static bool parse_strict_positive_int(const char *s, int *out) {
+    if (!s || !s[0] || !isdigit((unsigned char)s[0])) return false;
+    char *endptr = NULL;
+    long v = strtol(s, &endptr, 10);
+    if (endptr == s || *endptr != '\0' || v <= 0 || v > 2147483647L) return false;
+    *out = (int)v;
+    return true;
+}
+
+static bool is_safe_logo_url(const char *logo) {
+    if (!logo || !logo[0]) return false;
+    if (logo[0] == '/') return strstr(logo, "..") == NULL;
+    if (strncmp(logo, "https://", 8) == 0 || strncmp(logo, "http://", 7) == 0) return true;
+    if (strncmp(logo, "data:image/png;base64,", 22) == 0 ||
+        strncmp(logo, "data:image/jpeg;base64,", 23) == 0 ||
+        strncmp(logo, "data:image/jpg;base64,", 22) == 0 ||
+        strncmp(logo, "data:image/webp;base64,", 23) == 0) {
+        return true;
+    }
+    return false;
+}
+
 static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
                                   const char *url, const char *method, const char *body) {
     StrBuf sb;
@@ -243,7 +278,8 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
 
     if (strcmp(url, "/api/status") == 0 && strcmp(method, "GET") == 0) {
         db_status_to_json(app, &sb);
-        enum MHD_Result r = send_json(conn, MHD_HTTP_OK, sb.data, sb.len);
+        enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : MHD_HTTP_OK,
+                                      sb.oom ? NULL : sb.data, sb.len);
         sb_free(&sb);
         return r;
     }
@@ -270,10 +306,31 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
 
     /* /api/missions/:id[/towers|/route|/logs|/control] */
     if (strncmp(url, "/api/missions/", 14) == 0) {
-        int mid = 0;
+        const char *rest = url + 14;
+        const char *slash = strchr(rest, '/');
+        char id_buf[24] = {0};
         char sub[64] = {0};
-        int parts = sscanf(url + 14, "%d/%63s", &mid, sub);
-        if (mid <= 0 || parts < 1) {
+        int parts = 0;
+        if (slash) {
+            size_t id_len = (size_t)(slash - rest);
+            if (id_len == 0 || id_len >= sizeof(id_buf)) {
+                sb_free(&sb);
+                return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "Invalid mission ID");
+            }
+            memcpy(id_buf, rest, id_len);
+            id_buf[id_len] = '\0';
+            str_copy(sub, sizeof(sub), slash + 1);
+            if (!sub[0] || strchr(sub, '/') != NULL) {
+                sb_free(&sb);
+                return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "Invalid mission sub-route");
+            }
+            parts = 2;
+        } else {
+            str_copy(id_buf, sizeof(id_buf), rest);
+            parts = 1;
+        }
+        int mid = 0;
+        if (!parse_strict_positive_int(id_buf, &mid)) {
             sb_free(&sb);
             return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "Invalid mission ID");
         }
@@ -314,6 +371,9 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
                     sb_free(&sb);
                     return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "Invalid tower payload");
                 }
+            } else {
+                sb_free(&sb);
+                return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "POST requires JSON body or use GET");
             }
         } else if (parts == 2 && strcmp(sub, "route") == 0 && strcmp(method, "GET") == 0) {
             pthread_mutex_lock(&app->state_lock);
@@ -375,21 +435,31 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
                 sb_free(&sb);
                 return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "Invalid band payload");
             }
+        } else {
+            sb_free(&sb);
+            return send_json_error(conn, MHD_HTTP_METHOD_NOT_ALLOWED, "Use GET or POST with JSON body");
         }
-        enum MHD_Result r = send_json(conn, status, sb.data, sb.len);
+        enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : status,
+                                      sb.oom ? NULL : sb.data, sb.len);
         sb_free(&sb);
         return r;
     }
 
-    if (strncmp(url, "/api/bands/", 11) == 0 && strcmp(method, "PUT") == 0 && body) {
-        int bid = atoi(url + 11);
+    if (strncmp(url, "/api/bands/", 11) == 0) {
+        if (strcmp(method, "PUT") != 0 || !body) {
+            sb_free(&sb);
+            return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "Use PUT with JSON body");
+        }
+        int bid = 0;
         bool enabled = false;
-        if (bid <= 0 || !json_get_bool(body, "enabled", &enabled) ||
+        if (!parse_strict_positive_int(url + 11, &bid) ||
+            !json_get_bool(body, "enabled", &enabled) ||
             db_toggle_band(app, bid, enabled, &sb) != 0) {
             sb_free(&sb);
             return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "Invalid band ID or payload");
         }
-        enum MHD_Result r = send_json(conn, MHD_HTTP_OK, sb.data, sb.len);
+        enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : MHD_HTTP_OK,
+                                      sb.oom ? NULL : sb.data, sb.len);
         sb_free(&sb);
         return r;
     }
@@ -399,7 +469,7 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
             db_operators_to_json(app, &sb);
         } else if (strcmp(method, "POST") == 0 && body) {
             char name[128] = {0}, sname[64] = {0}, mcc[8] = "510", mnc[8] = {0}, color[16] = "#64748B";
-            char *logo = (char *)calloc(1, 350000);
+            char *logo = NULL;
             char bands_json[256];
             bool active = true;
             json_get_string(body, "name", name, sizeof(name));
@@ -407,32 +477,48 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
             json_get_string(body, "mcc", mcc, sizeof(mcc));
             json_get_string(body, "mnc", mnc, sizeof(mnc));
             json_get_string(body, "color", color, sizeof(color));
-            if (logo) json_get_string(body, "logo_url", logo, 350000);
+            if (strstr(body, "\"logo_url\"") != NULL) {
+                logo = (char *)calloc(1, 350000);
+                if (!logo) {
+                    sb_free(&sb);
+                    return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Out of memory");
+                }
+                json_get_string(body, "logo_url", logo, 350000);
+            }
             json_get_bool(body, "active", &active);
             extract_sanitized_bands_json(body, bands_json, sizeof(bands_json));
 
-            const char *safe_logo = NULL;
-            if (logo && logo[0]) {
-                if (logo[0] == '/' ||
-                    strncmp(logo, "https://", 8) == 0 ||
-                    strncmp(logo, "http://", 7) == 0 ||
-                    strncmp(logo, "data:image/", 11) == 0) {
-                    safe_logo = logo;
-                }
-            }
+            const char *safe_logo = is_safe_logo_url(logo) ? logo : NULL;
             int rc = db_add_operator(app, name, sname, mcc, mnc, color,
-                                     safe_logo,
-                                     bands_json, active, &sb);
+                                     safe_logo, bands_json, active, &sb);
             free(logo);
             if (rc == 0) status = MHD_HTTP_CREATED;
             else {
                 sb_free(&sb);
                 return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "Invalid or duplicate operator PLMN");
             }
+        } else {
+            sb_free(&sb);
+            return send_json_error(conn, MHD_HTTP_METHOD_NOT_ALLOWED, "Use GET or POST with JSON body");
         }
-        enum MHD_Result r = send_json(conn, status, sb.data, sb.len);
+        enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : status,
+                                      sb.oom ? NULL : sb.data, sb.len);
         sb_free(&sb);
         return r;
+    }
+
+    if (strcmp(url, "/api/registry/seed") == 0) {
+        if (strcmp(method, "POST") == 0) {
+            if (db_seed_regulatory_defaults(app, &sb) == 0) {
+                enum MHD_Result r = send_json(conn, MHD_HTTP_OK, sb.data, sb.len);
+                sb_free(&sb);
+                return r;
+            }
+            sb_free(&sb);
+            return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Failed to seed regulatory master data");
+        }
+        sb_free(&sb);
+        return send_json_error(conn, MHD_HTTP_METHOD_NOT_ALLOWED, "Use POST /api/registry/seed");
     }
 
     sb_free(&sb);
@@ -455,7 +541,7 @@ static enum MHD_Result on_request(void *cls, struct MHD_Connection *conn,
 
     ConnCtx *ctx = (ConnCtx *)(*con_cls);
     if (*upload_data_size > 0) {
-        if (ctx->len + *upload_data_size > CD_MAX_BODY_BYTES) {
+        if (*upload_data_size > CD_MAX_BODY_BYTES || ctx->len > CD_MAX_BODY_BYTES - *upload_data_size) {
             ctx->too_large = true;
             *upload_data_size = 0;
             return MHD_YES;
@@ -516,6 +602,7 @@ struct MHD_Daemon *http_server_start(AppState *app) {
         &on_request, app,
         MHD_OPTION_NOTIFY_COMPLETED, &on_request_done, NULL,
         MHD_OPTION_CONNECTION_LIMIT, (unsigned int)16, /* conservative for Pi Zero RAM */
+        MHD_OPTION_CONNECTION_MEMORY_LIMIT, (size_t)(64 * 1024),
         MHD_OPTION_CONNECTION_TIMEOUT, (unsigned int)60,
         MHD_OPTION_END);
 }

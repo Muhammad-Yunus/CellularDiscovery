@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -87,15 +87,24 @@ static int nmea_split(char *line, char *fields[], int max_fields) {
     return count;
 }
 
-static bool parse_dm_coord(const char *val, const char *hemi, double *out) {
+static bool parse_dm_coord(const char *val, const char *hemi, bool is_lat, double *out) {
     if (!val || !val[0] || !hemi || !hemi[0]) return false;
-    double raw = strtod(val, NULL);
-    if (!isfinite(raw)) return false;
+    char h = (char)toupper((unsigned char)hemi[0]);
+    if (is_lat) {
+        if (h != 'N' && h != 'S') return false;
+    } else {
+        if (h != 'E' && h != 'W') return false;
+    }
+    char *endptr = NULL;
+    double raw = strtod(val, &endptr);
+    if (endptr == val || !isfinite(raw) || raw < 0.0) return false;
     int deg = (int)(raw / 100.0);
     double mins = raw - (double)deg * 100.0;
+    if (mins < 0.0 || mins >= 60.0) return false;
     double dec = (double)deg + mins / 60.0;
-    if (hemi[0] == 'S' || hemi[0] == 'W') dec = -dec;
-    if (dec < -180.0 || dec > 180.0) return false;
+    if (h == 'S' || h == 'W') dec = -dec;
+    double limit = is_lat ? 90.0 : 180.0;
+    if (dec < -limit || dec > limit) return false;
     *out = dec;
     return true;
 }
@@ -104,16 +113,17 @@ static void handle_gga(AppState *app, const char *raw_line, char *fields[], int 
     if (nfields < 10) return;
     int fix_quality = atoi(fields[6]);
     int sats = atoi(fields[7]);
+    if (sats < 0) sats = 0;
     double hdop = fields[8][0] ? strtod(fields[8], NULL) : 99.9;
     double alt = fields[9][0] ? strtod(fields[9], NULL) : 0.0;
     double lat = 0.0, lon = 0.0;
-    bool ok_lat = parse_dm_coord(fields[2], fields[3], &lat);
-    bool ok_lon = parse_dm_coord(fields[4], fields[5], &lon);
+    bool ok_lat = parse_dm_coord(fields[2], fields[3], true, &lat);
+    bool ok_lon = parse_dm_coord(fields[4], fields[5], false, &lon);
 
     pthread_mutex_lock(&app->state_lock);
     str_copy(app->gps.nmea_gga, sizeof(app->gps.nmea_gga), raw_line);
     app->gps.satellites = sats;
-    app->gps.hdop = isfinite(hdop) ? hdop : 99.9;
+    app->gps.hdop = (isfinite(hdop) && hdop >= 0.0) ? hdop : 99.9;
 
     if (fix_quality > 0 && ok_lat && ok_lon) {
         app->gps.lat = lat;
@@ -125,6 +135,7 @@ static void handle_gga(AppState *app, const char *raw_line, char *fields[], int 
                  (sats >= 4) ? "3D FIX" : "2D FIX");
     } else {
         app->gps.has_valid_fix = false;
+        app->gps.speed_mps = 0.0;
         str_copy(app->gps.fix_type, sizeof(app->gps.fix_type), "NO FIX");
     }
     pthread_mutex_unlock(&app->state_lock);
@@ -136,8 +147,8 @@ static void handle_rmc(AppState *app, const char *raw_line, char *fields[], int 
     double knots = fields[7][0] ? strtod(fields[7], NULL) : 0.0;
     double course = fields[8][0] ? strtod(fields[8], NULL) : 0.0;
     double lat = 0.0, lon = 0.0;
-    bool ok_lat = parse_dm_coord(fields[3], fields[4], &lat);
-    bool ok_lon = parse_dm_coord(fields[5], fields[6], &lon);
+    bool ok_lat = parse_dm_coord(fields[3], fields[4], true, &lat);
+    bool ok_lon = parse_dm_coord(fields[5], fields[6], false, &lon);
 
     /* Build full UTC ISO-8601 timestamp from hhmmss + ddmmyy */
     char iso[32] = {0};
@@ -145,6 +156,7 @@ static void handle_rmc(AppState *app, const char *raw_line, char *fields[], int 
         int hh = 0, mm = 0, ss = 0, dd = 0, mo = 0, yy = 0;
         if (sscanf(fields[1], "%2d%2d%2d", &hh, &mm, &ss) == 3 &&
             sscanf(fields[9], "%2d%2d%2d", &dd, &mo, &yy) == 3 &&
+            hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 60 &&
             mo >= 1 && mo <= 12 && dd >= 1 && dd <= 31) {
             snprintf(iso, sizeof(iso), "20%02d-%02d-%02dT%02d:%02d:%02dZ",
                      yy, mo, dd, hh, mm, ss);
@@ -205,16 +217,17 @@ void *gps_thread_main(void *arg) {
     app->gps.baud_rate = app->cfg.gps_baud > 0 ? app->cfg.gps_baud : 9600;
     pthread_mutex_unlock(&app->state_lock);
 
-    while (app->running) {
+    while (atomic_load(&app->running)) {
         int baud = app->cfg.gps_baud > 0 ? app->cfg.gps_baud : probe_bauds[probe_idx % num_probe];
         int fd = open_uart(app->cfg.gps_dev, baud);
         if (fd < 0) {
             pthread_mutex_lock(&app->state_lock);
             app->gps.port_open = false;
             app->gps.has_valid_fix = false;
+            app->gps.speed_mps = 0.0;
             str_copy(app->gps.fix_type, sizeof(app->gps.fix_type), "NO FIX");
             pthread_mutex_unlock(&app->state_lock);
-            sleep(2);
+            for (int w = 0; w < 20 && atomic_load(&app->running); ++w) usleep(100000);
             continue;
         }
 
@@ -228,26 +241,28 @@ void *gps_thread_main(void *arg) {
         bool seen_valid_nmea = false;
         int64_t opened_ms = monotonic_ms();
 
-        while (app->running) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(fd, &rfds);
-            struct timeval tv = { 1, 0 };
-            int rv = select(fd + 1, &rfds, NULL, NULL, &tv);
+        while (atomic_load(&app->running)) {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int rv = poll(&pfd, 1, 1000);
 
             if (rv < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
-            if (rv == 0) {
-                /* Stale fix check: if no valid fix update for > 6s, drop back to NO FIX */
-                pthread_mutex_lock(&app->state_lock);
-                if (app->gps.has_valid_fix && (monotonic_ms() - app->gps.last_fix_ms > 6000)) {
-                    app->gps.has_valid_fix = false;
-                    str_copy(app->gps.fix_type, sizeof(app->gps.fix_type), "NO FIX");
-                }
-                pthread_mutex_unlock(&app->state_lock);
 
+            /* Stale fix check: drop back to NO FIX if no valid GGA/RMC fix update for > 6s */
+            pthread_mutex_lock(&app->state_lock);
+            if (app->gps.has_valid_fix && (monotonic_ms() - app->gps.last_fix_ms > 6000)) {
+                app->gps.has_valid_fix = false;
+                app->gps.speed_mps = 0.0;
+                str_copy(app->gps.fix_type, sizeof(app->gps.fix_type), "NO FIX");
+            }
+            pthread_mutex_unlock(&app->state_lock);
+
+            if (rv == 0) {
                 /* Auto-baud switch if no valid NMEA sentence received within 3.5s */
                 if (app->cfg.gps_baud == 0 && !seen_valid_nmea &&
                     (monotonic_ms() - opened_ms > 3500)) {
@@ -255,6 +270,9 @@ void *gps_thread_main(void *arg) {
                     break;
                 }
                 continue;
+            }
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                break;
             }
 
             char buf[256];

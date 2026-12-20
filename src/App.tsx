@@ -282,6 +282,15 @@ export default function App() {
     setBands((prev) => [...prev, added]);
   };
 
+  const handleSeedRegistryDefaults = async () => {
+    const res = await api.seedRegistryDefaults();
+    const [opList, bList] = await Promise.all([api.getOperators(), api.getBands()]);
+    setOperators(opList);
+    setBands(bList);
+    setDaemonOnline(true);
+    return res;
+  };
+
   if (loading) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-[#F8FAFC]">
@@ -383,10 +392,12 @@ export default function App() {
         <RegistryPage
           operators={operators}
           bands={bands}
+          daemonOnline={daemonOnline}
           onBack={() => setCurrentPage('home')}
           onToggleBand={handleToggleBand}
           onAddOperator={handleAddOperator}
           onAddBand={handleAddBand}
+          onSeedDefaults={handleSeedRegistryDefaults}
         />
       )}
 

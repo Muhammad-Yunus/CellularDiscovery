@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Plus, Upload, X } from 'lucide-react';
+import { ArrowLeft, Database, Plus, RotateCw, Upload, X } from 'lucide-react';
 import { OperatorLogo } from '../components/OperatorLogo';
 import { BandMaster, OperatorMaster, RATType } from '../types/telemetry';
 import { formatRatLabel } from '../utils/geo';
@@ -7,22 +7,36 @@ import { formatRatLabel } from '../utils/geo';
 interface RegistryPageProps {
   operators: OperatorMaster[];
   bands: BandMaster[];
+  daemonOnline: boolean;
   onBack: () => void;
   onToggleBand: (id: number, enabled: boolean) => Promise<void>;
   onAddOperator: (payload: Omit<OperatorMaster, 'id'>) => Promise<void>;
   onAddBand: (payload: Omit<BandMaster, 'id'>) => Promise<void>;
+  onSeedDefaults: () => Promise<{
+    seeded: boolean;
+    inserted: number;
+    operators_count: number;
+    bands_count: number;
+  }>;
 }
 
 export const RegistryPage: React.FC<RegistryPageProps> = ({
   operators,
   bands,
+  daemonOnline,
   onBack,
   onToggleBand,
   onAddOperator,
   onAddBand,
+  onSeedDefaults,
 }) => {
   const [opModal, setOpModal] = useState(false);
   const [bandModal, setBandModal] = useState(false);
+  const [seeding, setSeeding] = useState(false);
+  const [seedFeedback, setSeedFeedback] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   // Add Operator form
   const [opName, setOpName] = useState('');
@@ -105,24 +119,76 @@ export const RegistryPage: React.FC<RegistryPageProps> = ({
     setBandModal(false);
   };
 
+  const handleSeedDefaults = async () => {
+    setSeeding(true);
+    setSeedFeedback(null);
+    try {
+      const res = await onSeedDefaults();
+      setSeedFeedback({
+        kind: 'ok',
+        text:
+          res.inserted > 0
+            ? `Added ${res.inserted} row(s) · ${res.operators_count} operators, ${res.bands_count} bands in SQLite`
+            : `Already seeded · ${res.operators_count} operators, ${res.bands_count} bands in SQLite`,
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '';
+      setSeedFeedback({
+        kind: 'err',
+        text: daemonOnline && detail
+          ? `Seed failed: ${detail}`
+          : 'cellular_discovery_d is offline in this preview — run the C backend on Raspberry Pi Zero',
+      });
+    } finally {
+      setSeeding(false);
+    }
+  };
+
   return (
     <div className="mx-auto flex h-full min-h-0 w-full max-w-[1400px] flex-col gap-5">
       {/* Header */}
-      <div className="flex shrink-0 items-start gap-3.5">
-        <button
-          onClick={onBack}
-          className="aero-float mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#0F172A] transition-transform hover:scale-105"
-          aria-label="Back to Dashboard"
-        >
-          <ArrowLeft className="h-4 w-4" />
-        </button>
-        <div>
-          <h1 className="text-[26px] font-bold tracking-tight text-[#0F172A]">
-            Operators &amp; Frequency Bands Registry
-          </h1>
-          <p className="mt-0.5 text-sm text-[#64748B]">
-            Master Indonesian PLMN directory and scannable 4G LTE / 5G NR band plan configuration
-          </p>
+      <div className="flex shrink-0 flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-3.5">
+          <button
+            onClick={onBack}
+            className="aero-float mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#0F172A] transition-transform hover:scale-105"
+            aria-label="Back to Dashboard"
+          >
+            <ArrowLeft className="h-4 w-4" />
+          </button>
+          <div>
+            <h1 className="text-[26px] font-bold tracking-tight text-[#0F172A]">
+              Operators &amp; Frequency Bands Registry
+            </h1>
+            <p className="mt-0.5 text-sm text-[#64748B]">
+              Master Indonesian PLMN directory and scannable 4G LTE / 5G NR band plan configuration
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-col items-end gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleSeedDefaults()}
+            disabled={seeding}
+            className="aero-float inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-[#0F172A] ring-1 ring-[#E2E8F0] transition-colors hover:bg-[#F8FAFC] disabled:opacity-60 whitespace-nowrap"
+          >
+            {seeding ? (
+              <RotateCw className="h-3.5 w-3.5 animate-spin text-[#84CC16]" />
+            ) : (
+              <Database className="h-3.5 w-3.5 text-[#84CC16]" />
+            )}
+            Load ID Defaults
+          </button>
+          {seedFeedback && (
+            <span
+              className={`text-[11px] font-medium ${
+                seedFeedback.kind === 'ok' ? 'text-[#4D7C0F]' : 'text-[#E11D48]'
+              }`}
+            >
+              {seedFeedback.text}
+            </span>
+          )}
         </div>
       </div>
 
@@ -154,33 +220,48 @@ export const RegistryPage: React.FC<RegistryPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F1F5F9] text-xs">
-                {operators.map((op) => (
-                  <tr key={op.id} className="hover:bg-[#F8FAFC]">
-                    <td className="px-6 py-3.5">
-                      <div className="flex items-center gap-3">
-                        <OperatorLogo
-                          name={op.name}
-                          mccMnc={`${op.mcc}-${op.mnc}`}
-                          logoUrl={op.logo_url}
-                          color={op.color}
-                          size="md"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-semibold text-[#0F172A]">{op.name}</div>
-                          <div className="mt-0.5 font-mono text-[10.5px] text-[#64748B]">
-                            {op.bands.join(' · ')}
-                          </div>
-                        </div>
+                {operators.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="px-6 py-12 text-center">
+                      <div className="text-xs font-semibold text-[#0F172A]">
+                        No operators loaded from SQLite
                       </div>
-                    </td>
-                    <td className="px-4 py-3.5 font-mono text-[11.5px] font-medium text-[#334155] whitespace-nowrap">
-                      {op.mcc}-{op.mnc}
-                    </td>
-                    <td className="px-6 py-3.5 text-right font-mono-tabular font-semibold text-[#0F172A]">
-                      {op.sites_count}
+                      <p className="mt-1 text-[11px] text-[#64748B]">
+                        {daemonOnline
+                          ? 'Click "Load ID Defaults" to insert the 6 Indonesian MCC 510 operators.'
+                          : 'Waiting for cellular_discovery_d daemon (/api/operators).'}
+                      </p>
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  operators.map((op) => (
+                    <tr key={op.id} className="hover:bg-[#F8FAFC]">
+                      <td className="px-6 py-3.5">
+                        <div className="flex items-center gap-3">
+                          <OperatorLogo
+                            name={op.name}
+                            mccMnc={`${op.mcc}-${op.mnc}`}
+                            logoUrl={op.logo_url}
+                            color={op.color}
+                            size="md"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[#0F172A]">{op.name}</div>
+                            <div className="mt-0.5 font-mono text-[10.5px] text-[#64748B]">
+                              {op.bands.join(' · ')}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-[11.5px] font-medium text-[#334155] whitespace-nowrap">
+                        {op.mcc}-{op.mnc}
+                      </td>
+                      <td className="px-6 py-3.5 text-right font-mono-tabular font-semibold text-[#0F172A]">
+                        {op.sites_count}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -218,45 +299,60 @@ export const RegistryPage: React.FC<RegistryPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F1F5F9] text-xs">
-                {bands.map((b) => (
-                  <tr key={b.id} className="hover:bg-[#F8FAFC]">
-                    <td className="px-6 py-3.5">
-                      <div className="font-semibold text-[#0F172A]">
-                        {b.band_name}{' '}
-                        <span className="font-mono text-[11px] font-normal text-[#64748B]">
-                          {b.dl_freq_mhz.toFixed(1)} MHz
-                        </span>
+                {bands.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-6 py-12 text-center">
+                      <div className="text-xs font-semibold text-[#0F172A]">
+                        No frequency bands loaded from SQLite
                       </div>
-                      <div className="text-[11px] text-[#64748B]">{b.operator_name}</div>
-                    </td>
-                    <td className="px-4 py-3.5 font-mono text-[11px] font-semibold text-[#334155] whitespace-nowrap">
-                      {formatRatLabel(b.rat)}
-                    </td>
-                    <td className="px-4 py-3.5 font-mono-tabular text-[11px] text-[#475569]">
-                      {b.earfcn_start} – {b.earfcn_end}
-                    </td>
-                    <td className="px-4 py-3.5 text-right font-mono-tabular text-[11px] text-[#334155]">
-                      {b.bandwidth_mhz} MHz
-                    </td>
-                    <td className="px-6 py-3.5 text-right">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={b.enabled}
-                        onClick={() => onToggleBand(b.id, !b.enabled)}
-                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                          b.enabled ? 'bg-[#84CC16]' : 'bg-[#CBD5E1]'
-                        }`}
-                      >
-                        <span
-                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
-                            b.enabled ? 'translate-x-5.5' : 'translate-x-0.5'
-                          }`}
-                        />
-                      </button>
+                      <p className="mt-1 text-[11px] text-[#64748B]">
+                        {daemonOnline
+                          ? 'Click "Load ID Defaults" to insert Indonesian 4G LTE & 5G NR band allocations.'
+                          : 'Waiting for cellular_discovery_d daemon (/api/bands).'}
+                      </p>
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  bands.map((b) => (
+                    <tr key={b.id} className="hover:bg-[#F8FAFC]">
+                      <td className="px-6 py-3.5">
+                        <div className="font-semibold text-[#0F172A]">
+                          {b.band_name}{' '}
+                          <span className="font-mono text-[11px] font-normal text-[#64748B]">
+                            {b.dl_freq_mhz.toFixed(1)} MHz
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#64748B]">{b.operator_name}</div>
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-[11px] font-semibold text-[#334155] whitespace-nowrap">
+                        {formatRatLabel(b.rat)}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono-tabular text-[11px] text-[#475569]">
+                        {b.earfcn_start} – {b.earfcn_end}
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-mono-tabular text-[11px] text-[#334155]">
+                        {b.bandwidth_mhz} MHz
+                      </td>
+                      <td className="px-6 py-3.5 text-right">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={b.enabled}
+                          onClick={() => onToggleBand(b.id, !b.enabled)}
+                          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
+                            b.enabled ? 'bg-[#84CC16]' : 'bg-[#CBD5E1]'
+                          }`}
+                        >
+                          <span
+                            className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
+                              b.enabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
