@@ -1,0 +1,6 @@
+{
+  "name": "Cellular Discovery",
+  "description": "Drone-mounted Passive RF LTE/UMTS/GSM scanner dashboard for Raspberry Pi Zero, RTL-SDR V3, and u-blox NEO-M8N GPS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,172 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: #F8FAFC;
+  --color-surface: #FFFFFF;
+  --color-ink: #0F172A;
+  --color-muted: #64748B;
+  --color-line: #E2E8F0;
+  --color-lime-soft: #D9F99D;
+  --color-lime-active: #C6F36B;
+  --color-lime-brand: #84CC16;
+  --color-sky-progress: #0284C7;
+  --color-slate-kpi: #DCE5EE;
+
+  --shadow-floating: 0 8px 30px rgba(15, 23, 42, 0.08);
+  --shadow-floating-lg: 0 14px 40px rgba(15, 23, 42, 0.11);
+}
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  background-color: #F4F7FA;
+  color: #0F172A;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature Aero Tower frosted glass pills & cards floating directly over full-bleed map */
+.aero-glass {
+  background: rgba(255, 255, 255, 0.90);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 8px 28px rgba(15, 23, 42, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+}
+
+.aero-card {
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.09);
+  border: 1px solid rgba(226, 232, 240, 0.72);
+}
+
+.aero-float {
+  background: #FFFFFF;
+  box-shadow: 0 8px 26px rgba(15, 23, 42, 0.07);
+  border: 1px solid rgba(226, 232, 240, 0.82);
+}
+
+/* Soft cool sky-slate spatial canvas for non-map pages so the #F8FAFC concave bezel cutouts
+   around the left dock and top-right capsule stay clearly visible just like on the Home map */
+.aero-subpage-canvas {
+  background-color: #E6EEF5;
+  background-image:
+    radial-gradient(circle at 12% 16%, rgba(186, 230, 253, 0.34) 0%, rgba(186, 230, 253, 0) 42%),
+    radial-gradient(circle at 88% 84%, rgba(217, 249, 157, 0.22) 0%, rgba(217, 249, 157, 0) 38%),
+    radial-gradient(rgba(100, 116, 139, 0.14) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 28px 28px;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
+
+/* Leaflet map — cool airy white/blue pastel aesthetic matching Aero Tower */
+.leaflet-container {
+  background: #EAF2F8;
+  font-family: var(--font-sans);
+}
+
+.aero-osm-tiles {
+  filter: grayscale(0.28) saturate(0.62) brightness(1.09) contrast(0.86);
+}
+
+.leaflet-control-attribution {
+  background: rgba(255, 255, 255, 0.72) !important;
+  backdrop-filter: blur(4px);
+  font-size: 9px !important;
+  color: #64748B !important;
+  padding: 1px 7px !important;
+  border-top-left-radius: 6px;
+}
+
+.leaflet-control-attribution a {
+  color: #475569 !important;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 16px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  border: 1px solid #E2E8F0;
+  padding: 0;
+}
+
+.leaflet-popup-content {
+  margin: 0;
+}
+
+.leaflet-tooltip.aero-map-label {
+  background: #FFFFFF;
+  border: 1px solid rgba(226, 232, 240, 0.9);
+  border-radius: 9999px;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.11);
+  color: #0F172A;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: 10.5px;
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+
+.leaflet-tooltip.aero-map-label::before {
+  display: none;
+}
+
+@keyframes softPulseRing {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+.drone-pulse-ring {
+  animation: softPulseRing 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drone-pulse-ring {
+    animation: none;
+  }
+}
