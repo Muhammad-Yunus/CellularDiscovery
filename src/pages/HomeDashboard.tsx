@@ -7,7 +7,7 @@ import { Mission, OperatorMaster, RATType, ScanRecord, SystemStatus, Tower } fro
 import { formatCoord, formatRatLabel, formatShortTime } from '../utils/geo';
 
 interface HomeDashboardProps {
-  mission: Mission;
+  mission: Mission | null;
   towers: Tower[];
   scans: ScanRecord[];
   operators: OperatorMaster[];
@@ -34,16 +34,18 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const [ratFilter, setRatFilter] = useState<'ALL' | RATType>('ALL');
 
   const missionTowers = useMemo(
-    () => towers.filter((t) => t.mission_id === mission.id),
-    [towers, mission.id]
+    () => (mission ? towers.filter((t) => t.mission_id === mission.id) : []),
+    [towers, mission]
   );
 
   const missionScans = useMemo(
     () =>
-      scans.filter(
-        (s) => s.mission_id === mission.id && (ratFilter === 'ALL' || s.rat === ratFilter)
-      ),
-    [scans, mission.id, ratFilter]
+      mission
+        ? scans.filter(
+            (s) => s.mission_id === mission.id && (ratFilter === 'ALL' || s.rat === ratFilter)
+          )
+        : [],
+    [scans, mission, ratFilter]
   );
 
   const visibleTowers = useMemo(() => {
@@ -76,11 +78,14 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
   const activeOpCount = useMemo(() => {
     const set = new Set(missionScans.map((s) => `${s.mcc}-${s.mnc}`));
-    return set.size || operators.filter((o) => o.active).length;
-  }, [missionScans, operators]);
+    return set.size;
+  }, [missionScans]);
 
   const isInside = status.geofence.state === 'INSIDE';
-  const isScanning = mission.status === 'RUNNING' && isInside;
+  const isScanning = mission?.status === 'RUNNING' && isInside;
+  const hasGpsFix = status.gps.fix_type !== 'NO FIX' && (status.gps.lat !== 0 || status.gps.lon !== 0);
+  const mapDroneLat = hasGpsFix ? status.gps.lat : activeTower?.lat ?? -6.2088;
+  const mapDroneLon = hasGpsFix ? status.gps.lon : activeTower?.lon ?? 106.8456;
 
   return (
     <div className="relative h-full w-full">
@@ -88,14 +93,14 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
       <GisMap
         towers={visibleTowers.length ? visibleTowers : missionTowers}
         scans={missionScans}
-        droneLat={status.gps.lat}
-        droneLon={status.gps.lon}
+        droneLat={mapDroneLat}
+        droneLon={mapDroneLon}
         droneHeading={status.gps.heading_deg}
-        droneLabel={mission.drone_name || 'Passive RF'}
-        geofenceRadiusM={mission.radius_m}
+        droneLabel={mission?.drone_name || 'Passive RF'}
+        geofenceRadiusM={mission?.radius_m ?? 30}
         selectedTowerId={activeTower?.tower_id ?? null}
         onSelectTower={onSelectTower}
-        fitKey={`home-${mission.id}`}
+        fitKey={`home-${mission?.id ?? 'none'}`}
       />
 
       {/* Floating Circular Back Button directly below Top-Left Brand Mark */}
@@ -126,7 +131,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             />
             {isScanning
               ? 'Active Scan'
-              : mission.status === 'PAUSED'
+              : mission?.status === 'PAUSED'
               ? 'PAUSED'
               : 'IDLE'}
           </span>
@@ -157,15 +162,17 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         {/* Sleek Medium-Weight Title & Quiet Monospace Subtitle (matches Aero Tower lightness) */}
         <div>
           <h1 className="truncate text-[20px] font-medium leading-tight tracking-[-0.02em] text-[#0F172A] lg:text-[22px]">
-            {activeTower ? activeTower.tower_name : mission.name}
+            {activeTower ? activeTower.tower_name : mission ? mission.name : 'Passive RF Scanner'}
           </h1>
           <p className="mt-1 truncate text-[11px] text-[#64748B]">
             <span className="font-mono">
               {activeTower
                 ? `${activeTower.tower_id} · ${formatCoord(activeTower.lat)}, ${formatCoord(activeTower.lon)}`
-                : mission.name}
+                : mission
+                ? mission.name
+                : 'No active mission loaded from SQLite'}
             </span>
-            {activeTower && ` · ${activeTower.height_m}m · R ${mission.radius_m}m`}
+            {activeTower && mission && ` · ${activeTower.height_m}m · R ${mission.radius_m}m`}
           </p>
         </div>
 
@@ -199,8 +206,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </p>
         ) : (
           <p className="text-[12px] leading-[1.55] text-[#64748B]">
-            No {ratFilter === 'ALL' ? '' : `${formatRatLabel(ratFilter)} `}measurements recorded
-            within the {mission.radius_m}m geofence radius yet.
+            {mission
+              ? `No ${ratFilter === 'ALL' ? '' : `${formatRatLabel(ratFilter)} `}measurements recorded within the ${mission.radius_m}m geofence radius yet.`
+              : 'Connect cellular_discovery_d on Raspberry Pi Zero and create a mission to begin Passive RF recording.'}
           </p>
         )}
 
@@ -209,17 +217,21 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           <div className="flex items-center justify-between gap-2.5">
             <div className="min-w-0">
               <div className="truncate text-[10.5px] font-semibold text-[#0F172A] font-mono">
-                GPS {formatCoord(status.gps.lat)}, {formatCoord(status.gps.lon)}
+                {hasGpsFix
+                  ? `GPS ${formatCoord(status.gps.lat)}, ${formatCoord(status.gps.lon)}`
+                  : `GPS ${status.gps.fix_type} · ${status.gps.serial_port}`}
               </div>
               <div className="mt-0.5 truncate text-[10px] text-[#64748B] font-mono">
-                {formatShortTime(status.gps.utc_timestamp)} · Alt {status.gps.altitude_msl.toFixed(1)}m
+                {status.gps.utc_timestamp
+                  ? `${formatShortTime(status.gps.utc_timestamp)} · Alt ${status.gps.altitude_msl.toFixed(1)}m`
+                  : `${status.gps.satellites} SAT · Waiting for NEO-M8N`}
               </div>
             </div>
             <button
-              onClick={() => onOpenMissionDetail(mission.id)}
+              onClick={() => (mission ? onOpenMissionDetail(mission.id) : onOpenMissions())}
               className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#0F172A] px-3.5 py-2 text-[10.5px] font-semibold text-white transition-colors hover:bg-[#1E293B] whitespace-nowrap"
             >
-              Details
+              {mission ? 'Details' : 'Missions'}
               <ArrowRight className="h-3 w-3" />
             </button>
           </div>
@@ -301,16 +313,18 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
       {/* Mobile-only compact bottom bar (< md) */}
       <div className="aero-card absolute bottom-3.5 left-[72px] right-3.5 z-[420] flex items-center justify-between gap-3 rounded-2xl p-3 md:hidden">
         <div className="min-w-0">
-          <div className="truncate text-xs font-semibold text-[#0F172A]">{mission.name}</div>
+          <div className="truncate text-xs font-semibold text-[#0F172A]">
+            {mission ? mission.name : 'Passive RF Scanner'}
+          </div>
           <div className="font-mono text-[10px] text-[#64748B]">
             {status.geofence.state} · {status.geofence.distance_m.toFixed(1)}m · {missionScans.length} scans
           </div>
         </div>
         <button
-          onClick={() => onOpenMissionDetail(mission.id)}
+          onClick={() => (mission ? onOpenMissionDetail(mission.id) : onOpenMissions())}
           className="shrink-0 rounded-full bg-[#0F172A] px-3 py-1.5 text-[11px] font-semibold text-white whitespace-nowrap"
         >
-          Details →
+          {mission ? 'Details →' : 'Missions →'}
         </button>
       </div>
     </div>

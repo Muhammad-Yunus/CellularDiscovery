@@ -1,0 +1,19 @@
+[Unit]
+Description=Cellular Discovery Pure C Passive RF & GPS Daemon
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cellular-discovery
+ExecStart=/opt/cellular-discovery/cellular_discovery_d -p 8080 -w /opt/cellular-discovery/www -d /opt/cellular-discovery/data/cellular_discovery.db -g /dev/ttyAMA0 -b 0 -s srsran_cell_search -P 2
+Restart=always
+RestartSec=3
+MemoryMax=180M
+OOMScoreAdjust=100
+SupplementaryGroups=dialout plugdev
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/cellular-discovery/data
+
+[Install]
+WantedBy=multi-user.target
