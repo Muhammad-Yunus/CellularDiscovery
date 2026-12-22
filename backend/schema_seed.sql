@@ -99,14 +99,14 @@ CREATE TABLE IF NOT EXISTS bands_master (
   UNIQUE(rat, band_name)
 );
 
--- Default Indonesian Telco Operators (MCC 510) with official uploaded logo paths
+-- Default Indonesian Telco Operators (MCC 510) with tracked logo paths
 INSERT OR IGNORE INTO operators_master (name, short_name, mcc, mnc, color, logo_url, bands_json, active) VALUES
-  ('Telkomsel', 'Telkomsel', '510', '10', '#EF4444', '/assets/aistudio/logo_telkomsel_86fc195f.png', '["B1","B3","B8","B40","n40"]', 1),
-  ('Indosat Ooredoo Hutchison', 'Indosat', '510', '01', '#F59E0B', '/assets/aistudio/logo_indosat_21e8f26a.png', '["B1","B3","B8","n3"]', 1),
-  ('XL Axiata', 'XL Axiata', '510', '11', '#0EA5E9', '/assets/aistudio/logo_xl_ab26eb22.png', '["B1","B3","B8","n3"]', 1),
-  ('Smartfren', 'Smartfren', '510', '09', '#E11D48', '/assets/aistudio/logo_smartfrend_4964fdc1.png', '["B5","B40"]', 1),
-  ('Tri (3 Indonesia)', 'Tri', '510', '89', '#EC4899', '/assets/aistudio/logo_tri_e41bf844.png', '["B1","B3"]', 1),
-  ('AXIS', 'AXIS', '510', '08', '#7C3AED', '/assets/aistudio/logo_axis_b5af49b8.png', '["B1","B3"]', 1);
+  ('Telkomsel', 'Telkomsel', '510', '10', '#EF4444', '/assets/operators/telkomsel.png', '["B1","B3","B8","B40","n40"]', 1),
+  ('Indosat Ooredoo Hutchison', 'Indosat', '510', '01', '#F59E0B', '/assets/operators/indosat.png', '["B1","B3","B8","n3"]', 1),
+  ('XL Axiata', 'XL Axiata', '510', '11', '#0EA5E9', '/assets/operators/xl.png', '["B1","B3","B8","n3"]', 1),
+  ('Smartfren', 'Smartfren', '510', '09', '#E11D48', '/assets/operators/smartfren.png', '["B5","B40"]', 1),
+  ('Tri (3 Indonesia)', 'Tri', '510', '89', '#EC4899', '/assets/operators/tri.png', '["B1","B3"]', 1),
+  ('AXIS', 'AXIS', '510', '08', '#7C3AED', '/assets/operators/axis.png', '["B1","B3"]', 1);
 
 -- Default Indonesian Regulated 4G LTE / 5G NR Frequency Bands (3GPP / Kominfo)
 INSERT OR IGNORE INTO bands_master (rat, band_name, dl_freq_mhz, earfcn_start, earfcn_end, bandwidth_mhz, mcc, mnc, operator_name, enabled) VALUES

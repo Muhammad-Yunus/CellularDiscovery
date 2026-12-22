@@ -93,13 +93,13 @@ jobs:
           set -euo pipefail
           test -f dist/index.html || { echo "::error::dist/index.html missing"; exit 1; }
           for logo in \
-            logo_telkomsel_86fc195f.png \
-            logo_indosat_21e8f26a.png \
-            logo_xl_ab26eb22.png \
-            logo_smartfrend_4964fdc1.png \
-            logo_tri_e41bf844.png \
-            logo_axis_b5af49b8.png; do
-            test -f "dist/assets/aistudio/${logo}" || { echo "::error::Missing operator logo: ${logo}"; exit 1; }
+            telkomsel.png \
+            indosat.png \
+            xl.png \
+            smartfren.png \
+            tri.png \
+            axis.png; do
+            test -f "dist/assets/operators/${logo}" || { echo "::error::Missing operator logo: ${logo}"; exit 1; }
           done
           echo "Frontend build verified ($(du -sh dist | awk '{print $1}'))"
 

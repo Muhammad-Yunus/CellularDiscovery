@@ -103,22 +103,22 @@ export function getOperatorColor(mno: string, mccMnc?: string): string {
 export function getOperatorLogo(mno: string, mccMnc?: string): string | null {
   const key = `${mno} ${mccMnc ?? ''}`.toLowerCase();
   if (key.includes('telkomsel') || key.includes('510-10')) {
-    return '/assets/aistudio/logo_telkomsel_86fc195f.png';
+    return '/assets/operators/telkomsel.png';
   }
   if (key.includes('indosat') || key.includes('ioh') || key.includes('510-01')) {
-    return '/assets/aistudio/logo_indosat_21e8f26a.png';
+    return '/assets/operators/indosat.png';
   }
   if (key.includes('xl') || key.includes('510-11')) {
-    return '/assets/aistudio/logo_xl_ab26eb22.png';
+    return '/assets/operators/xl.png';
   }
   if (key.includes('smartfren') || key.includes('510-09')) {
-    return '/assets/aistudio/logo_smartfrend_4964fdc1.png';
+    return '/assets/operators/smartfren.png';
   }
   if (key.includes('tri') || key.includes('510-89')) {
-    return '/assets/aistudio/logo_tri_e41bf844.png';
+    return '/assets/operators/tri.png';
   }
   if (key.includes('axis') || key.includes('510-08')) {
-    return '/assets/aistudio/logo_axis_b5af49b8.png';
+    return '/assets/operators/axis.png';
   }
   return null;
 }
