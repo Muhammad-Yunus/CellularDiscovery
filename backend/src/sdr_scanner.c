@@ -617,6 +617,9 @@ void *sdr_thread_main(void *arg) {
     int64_t nr_next_try_ms = 0;
     RfSourceKind prev_kind = RF_SOURCE_NONE;
     NrEngineKind prev_nr_kind = NR_ENGINE_NONE;
+    /* Transition-only gate tracker so journald stays clean while tracing why scans start/pause */
+    int prev_gate = -1; /* 0=no_mission, 1=no_gps, 2=outside, 3=no_engine, 4=no_bands, 5=active */
+    bool prev_srsran_ok = true;
 
     pthread_mutex_lock(&app->state_lock);
     str_copy(app->sdr.device_name, sizeof(app->sdr.device_name), "Probing SDR...");
@@ -673,6 +676,18 @@ void *sdr_thread_main(void *arg) {
             nr_next_try_ms = 0;
         }
 
+        if (srsran_ok != prev_srsran_ok) {
+            if (!srsran_ok) {
+                fprintf(stderr, "[lte] WARN: srsRAN binary '%s' not found/executable in PATH — LTE scan disabled\n",
+                        app->cfg.sdr_bin);
+                fflush(stderr);
+            } else {
+                fprintf(stdout, "[lte] srsRAN binary '%s' detected in PATH\n", app->cfg.sdr_bin);
+                fflush(stdout);
+            }
+            prev_srsran_ok = srsran_ok;
+        }
+
         pthread_mutex_lock(&app->state_lock);
         app->sdr.connected = sdr_present;
         app->sdr.srsran_available = srsran_ok;
@@ -692,6 +707,11 @@ void *sdr_thread_main(void *arg) {
         /* Evaluate active mission + Haversine geofence */
         MissionRow mission;
         if (db_get_active_mission(app, &mission) != 0) {
+            if (prev_gate != 0) {
+                fprintf(stdout, "[scanner] Waiting: no RUNNING mission\n");
+                fflush(stdout);
+                prev_gate = 0;
+            }
             pthread_mutex_lock(&app->state_lock);
             app->geofence.active_mission_id = 0;
             app->geofence.nearest_tower_id[0] = '\0';
@@ -708,7 +728,11 @@ void *sdr_thread_main(void *arg) {
 
         TowerRow *towers = NULL;
         size_t tcount = 0;
-        db_get_mission_towers_array(app, mission.id, &towers, &tcount);
+        if (db_get_mission_towers_array(app, mission.id, &towers, &tcount) != 0) {
+            fprintf(stderr, "[scanner] WARN: OOM loading towers for mission #%d (using partial list=%zu)\n",
+                    mission.id, tcount);
+            fflush(stderr);
+        }
 
         TowerRow nearest;
         memset(&nearest, 0, sizeof(nearest));
@@ -741,6 +765,23 @@ void *sdr_thread_main(void *arg) {
         pthread_mutex_unlock(&app->state_lock);
 
         if (!inside || !any_ready) {
+            int gate = !gps.has_valid_fix ? 1 : (!inside ? 2 : 3);
+            if (gate != prev_gate) {
+                if (gate == 1) {
+                    fprintf(stdout, "[scanner] Mission #%d armed — waiting for valid GPS fix (sats=%d)\n",
+                            mission.id, gps.satellites);
+                } else if (gate == 2) {
+                    fprintf(stdout, "[scanner] Mission #%d OUTSIDE geofence (nearest=%s, dist=%.1fm > radius=%.1fm, towers=%zu)\n",
+                            mission.id, has_nearest ? nearest.tower_id : "-", min_dist, mission.radius_m, tcount);
+                } else {
+                    fprintf(stdout, "[scanner] Mission #%d INSIDE geofence (%s, %.1fm) — waiting for SDR/NR engine (sdr=%s, srsran=%s, nr=%s)\n",
+                            mission.id, nearest.tower_id, min_dist,
+                            sdr_present ? rf.id : "none", srsran_ok ? "ok" : "missing",
+                            nr_ready ? nr.id : "none");
+                }
+                fflush(stdout);
+                prev_gate = gate;
+            }
             pthread_mutex_lock(&app->state_lock);
             str_copy(app->sdr.decoder_state, sizeof(app->sdr.decoder_state),
                      lte_ready ? "SEARCHING" : "IDLE");
@@ -754,11 +795,28 @@ void *sdr_thread_main(void *arg) {
         /* Unified dual-RAT band sweep: cycles through ALL enabled LTE & NR bands across all Telcos */
         BandRow *bands = NULL;
         size_t bcount = 0;
-        db_get_enabled_bands(app, NULL, &bands, &bcount);
+        if (db_get_enabled_bands(app, NULL, &bands, &bcount) != 0) {
+            fprintf(stderr, "[scanner] WARN: OOM loading enabled bands (using partial list=%zu)\n", bcount);
+            fflush(stderr);
+        }
         if (bcount == 0) {
+            if (prev_gate != 4) {
+                fprintf(stdout, "[scanner] Mission #%d INSIDE geofence but 0 bands enabled in Registry\n",
+                        mission.id);
+                fflush(stdout);
+                prev_gate = 4;
+            }
             free(bands);
             sleep_interruptible_ms(app, 2000);
             continue;
+        }
+
+        if (prev_gate != 5) {
+            fprintf(stdout, "[scanner] Mission #%d ACTIVE inside geofence (%s, dist=%.1fm <= %.1fm) — sweeping %zu band(s) [lte=%s, nr=%s]\n",
+                    mission.id, nearest.tower_id, min_dist, mission.radius_m, bcount,
+                    lte_ready ? rf.id : "off", nr_ready ? nr.id : "off");
+            fflush(stdout);
+            prev_gate = 5;
         }
 
         int64_t now_ms = monotonic_ms();

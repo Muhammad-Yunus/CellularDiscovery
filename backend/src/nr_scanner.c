@@ -429,8 +429,9 @@ static int nr_at_query(int fd, const char *cmd, char *resp, size_t resp_cap, int
     return used > 0 ? 0 : -1;
 }
 
-static bool nr_modem_identify(const char *dev, int baud, char *model_out, size_t model_cap) {
-    int fd = nr_open_serial_rw(dev, baud, false);
+static bool nr_modem_identify(const char *dev, int baud, bool log_errors,
+                              char *model_out, size_t model_cap) {
+    int fd = nr_open_serial_rw(dev, baud, log_errors);
     if (fd < 0) return false;
 
     char buf[512];
@@ -501,8 +502,11 @@ static bool nr_probe_modem(const AppState *app, NrEngineInfo *out) {
     char found_dev[64] = {0};
     char model[64] = {0};
     if (app->cfg.nr_modem_dev[0] != '\0') {
-        if (strcmp(app->cfg.nr_modem_dev, app->cfg.gps_dev) != 0 &&
-            nr_modem_identify(app->cfg.nr_modem_dev, baud, model, sizeof(model))) {
+        if (strcmp(app->cfg.nr_modem_dev, app->cfg.gps_dev) == 0) {
+            fprintf(stderr, "[nr] WARN: Refusing -U %s because it conflicts with GPS UART %s\n",
+                    app->cfg.nr_modem_dev, app->cfg.gps_dev);
+            fflush(stderr);
+        } else if (nr_modem_identify(app->cfg.nr_modem_dev, baud, true, model, sizeof(model))) {
             str_copy(found_dev, sizeof(found_dev), app->cfg.nr_modem_dev);
         }
     } else {
@@ -510,7 +514,7 @@ static bool nr_probe_modem(const AppState *app, NrEngineInfo *out) {
         for (size_t i = 0; i < count; ++i) {
             const char *cand = g_nr_modem_candidates[i];
             if (strcmp(cand, app->cfg.gps_dev) == 0) continue; /* never steal GPS UART */
-            if (nr_modem_identify(cand, baud, model, sizeof(model))) {
+            if (nr_modem_identify(cand, baud, false, model, sizeof(model))) {
                 str_copy(found_dev, sizeof(found_dev), cand);
                 break;
             }
@@ -666,7 +670,7 @@ static void nr_parse_qeng_response(AppState *app, const MissionRow *mission, con
             nr_init_scan_base(&rec, mission, nearest, dist_m, band);
             if (nr_is_digits_only(f[4], 3, 3)) str_copy(rec.mcc, sizeof(rec.mcc), f[4]);
             if (nr_is_digits_only(f[5], 2, 3)) str_copy(rec.mnc, sizeof(rec.mnc), f[5]);
-            if (f[6][0] && strcmp(f[6], "-") != 0) str_copy(rec.cell_id, sizeof(rec.cell_id), f[6]);
+            if (nr_is_valid_cell_id(f[6])) str_copy(rec.cell_id, sizeof(rec.cell_id), f[6]);
             if (band_num > 0) snprintf(rec.band, sizeof(rec.band), "n%d", band_num);
             rec.earfcn = arfcn;
             rec.freq_mhz = nr_arfcn_to_freq_mhz(arfcn);
@@ -805,17 +809,40 @@ static int nr_scan_via_modem_at(AppState *app, const MissionRow *mission, const 
 /* ---------------- Engine 2: Optional free5GRAN Passive SA SDR Adapter ---------------- */
 
 static bool nr_probe_free5gran(const AppState *app, const RfSourceInfo *rf, NrEngineInfo *out) {
+    static int prev_f5g_reason = 0; /* 0=ok/unwarned, 1=no_wideband_sdr, 2=no_bin, 3=no_cfg */
+    bool explicit_mode = (app->cfg.nr_mode == NR_MODE_FREE5GRAN);
+
     if (!rf || !rf->present || !rf->supports_full_sib1) {
         /* 5G NR SSB/SIB1 requires a wideband SDR (e.g. HackRF One), never RTL-SDR V3 */
+        if (explicit_mode && prev_f5g_reason != 1) {
+            fprintf(stderr, "[nr] WARN: free5GRAN mode requires wideband SDR (HackRF One), current SDR='%s'\n",
+                    (rf && rf->present) ? rf->device_name : "none");
+            fflush(stderr);
+            prev_f5g_reason = 1;
+        }
         return false;
     }
     const char *bin = app->cfg.nr_sdr_bin[0] ? app->cfg.nr_sdr_bin : "free5GRAN";
-    if (!nr_binary_exists_in_path(bin)) return false;
+    if (!nr_binary_exists_in_path(bin)) {
+        if (explicit_mode && prev_f5g_reason != 2) {
+            fprintf(stderr, "[nr] WARN: free5GRAN binary '%s' not found/executable in PATH\n", bin);
+            fflush(stderr);
+            prev_f5g_reason = 2;
+        }
+        return false;
+    }
 
     /* free5GRAN requires a user-supplied libconfig file path (-C) to avoid guessed config keys */
     if (!app->cfg.nr_cfg_path[0] || access(app->cfg.nr_cfg_path, R_OK) != 0) {
+        if (explicit_mode && prev_f5g_reason != 3) {
+            fprintf(stderr, "[nr] WARN: free5GRAN requires readable config via -C <path> (current='%s')\n",
+                    app->cfg.nr_cfg_path[0] ? app->cfg.nr_cfg_path : "-");
+            fflush(stderr);
+            prev_f5g_reason = 3;
+        }
         return false;
     }
+    prev_f5g_reason = 0;
 
     memset(out, 0, sizeof(*out));
     out->kind = NR_ENGINE_FREE5GRAN;

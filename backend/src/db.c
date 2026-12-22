@@ -288,6 +288,9 @@ int db_get_mission_towers_array(AppState *app, int mission_id, TowerRow **out_ro
             str_copy(r->status, sizeof(r->status), col_str(stmt, 9));
         }
         sqlite3_finalize(stmt);
+    } else {
+        fprintf(stderr, "[db] WARN: db_get_mission_towers_array prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
     pthread_mutex_unlock(&app->db_lock);
 
@@ -338,6 +341,9 @@ int db_get_enabled_bands(AppState *app, const char *rat, BandRow **out_rows, siz
             b->enabled = sqlite3_column_int(stmt, 10);
         }
         sqlite3_finalize(stmt);
+    } else {
+        fprintf(stderr, "[db] WARN: db_get_enabled_bands prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
     pthread_mutex_unlock(&app->db_lock);
 
@@ -430,7 +436,11 @@ void db_checkpoint_wal(AppState *app) {
     pthread_mutex_lock(&app->db_lock);
     if (app->db) {
         int log_frames = 0, ckpt_frames = 0;
-        sqlite3_wal_checkpoint_v2(app->db, NULL, SQLITE_CHECKPOINT_PASSIVE, &log_frames, &ckpt_frames);
+        int rc = sqlite3_wal_checkpoint_v2(app->db, NULL, SQLITE_CHECKPOINT_PASSIVE, &log_frames, &ckpt_frames);
+        if (rc != SQLITE_OK && rc != SQLITE_BUSY) {
+            fprintf(stderr, "[db] WARN: WAL checkpoint returned rc=%d: %s\n", rc, sqlite3_errmsg(app->db));
+            fflush(stderr);
+        }
     }
     pthread_mutex_unlock(&app->db_lock);
 }
@@ -872,8 +882,14 @@ int db_create_mission(AppState *app, const char *name, const char *desc, double 
         sqlite3_bind_text(stmt, 5, now, -1, SQLITE_TRANSIENT);
         if (sqlite3_step(stmt) == SQLITE_DONE) {
             new_id = (int)sqlite3_last_insert_rowid(app->db);
+        } else {
+            fprintf(stderr, "[db] WARN: db_create_mission step failed: %s\n", sqlite3_errmsg(app->db));
+            fflush(stderr);
         }
         sqlite3_finalize(stmt);
+    } else {
+        fprintf(stderr, "[db] WARN: db_create_mission prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
     if (new_id > 0 && out_json) {
         const char *q = "SELECT id, name, description, radius_m, status, created_at, updated_at, drone_name FROM missions WHERE id = ?;";
@@ -926,7 +942,14 @@ int db_update_mission(AppState *app, int id, const char *name, bool has_name,
         sqlite3_bind_text(stmt, 9, now, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 10, id);
         if (sqlite3_step(stmt) == SQLITE_DONE) changes = sqlite3_changes(app->db);
+        else {
+            fprintf(stderr, "[db] WARN: db_update_mission step failed: %s\n", sqlite3_errmsg(app->db));
+            fflush(stderr);
+        }
         sqlite3_finalize(stmt);
+    } else {
+        fprintf(stderr, "[db] WARN: db_update_mission prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
     if (changes > 0 && out_json) {
         const char *q = "SELECT id, name, description, radius_m, status, created_at, updated_at, drone_name FROM missions WHERE id = ?;";
@@ -947,14 +970,14 @@ int db_control_mission(AppState *app, int id, const char *action, StrBuf *out_js
 
     if (strcmp(action, "start") == 0) {
         next_status = "RUNNING";
-        msg = "Mission state -> RUNNING. Haversine geofence and RTL-SDR V3 srsRAN cell_search armed.";
+        msg = "Mission state -> RUNNING. Haversine geofence and modular RF/5G scanners armed.";
     } else if (strcmp(action, "pause") == 0) {
         next_status = "PAUSED";
-        msg = "Mission state -> PAUSED. Holding current waypoint, RF scanner paused.";
+        msg = "Mission state -> PAUSED. Holding current waypoint, RF/5G scanning paused.";
     } else if (strcmp(action, "stop") == 0) {
         next_status = "STOPPED";
         level = "WARN";
-        msg = "Mission state -> STOPPED. Checkpointed SQLite WAL journal and idled R820T2 tuner.";
+        msg = "Mission state -> STOPPED. Checkpointed SQLite WAL journal and idled RF/5G scanners.";
     } else {
         return -1;
     }
@@ -965,7 +988,7 @@ int db_control_mission(AppState *app, int id, const char *action, StrBuf *out_js
     int ok = -1;
     pthread_mutex_lock(&app->db_lock);
     if (strcmp(action, "start") == 0) {
-        /* Single RTL-SDR V3 dongle: pause any other running mission first */
+        /* Pause any other running mission first so single RF dongle isn't contended */
         sqlite3_stmt *ps = NULL;
         if (sqlite3_prepare_v2(app->db,
                 "UPDATE missions SET status = 'PAUSED', updated_at = ? WHERE id != ? AND status = 'RUNNING';",
@@ -984,8 +1007,16 @@ int db_control_mission(AppState *app, int id, const char *action, StrBuf *out_js
         sqlite3_bind_text(us, 1, next_status, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(us, 2, now, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(us, 3, id);
-        if (sqlite3_step(us) == SQLITE_DONE && sqlite3_changes(app->db) > 0) ok = 0;
+        int rc = sqlite3_step(us);
+        if (rc == SQLITE_DONE && sqlite3_changes(app->db) > 0) ok = 0;
+        else if (rc != SQLITE_DONE) {
+            fprintf(stderr, "[db] WARN: db_control_mission step failed: %s\n", sqlite3_errmsg(app->db));
+            fflush(stderr);
+        }
         sqlite3_finalize(us);
+    } else {
+        fprintf(stderr, "[db] WARN: db_control_mission prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
 
     if (ok == 0 && out_json) {
@@ -1052,8 +1083,16 @@ int db_add_tower(AppState *app, int mission_id, const char *tower_id, const char
         sqlite3_bind_double(stmt, 6, height_m > 0 ? height_m : 35.0);
         sqlite3_bind_text(stmt, 7, ring_notes ? ring_notes : "", -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 8, next_seq);
-        if (sqlite3_step(stmt) == SQLITE_DONE) new_id = (int)sqlite3_last_insert_rowid(app->db);
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_DONE) new_id = (int)sqlite3_last_insert_rowid(app->db);
+        else {
+            fprintf(stderr, "[db] WARN: db_add_tower step failed: %s\n", sqlite3_errmsg(app->db));
+            fflush(stderr);
+        }
         sqlite3_finalize(stmt);
+    } else {
+        fprintf(stderr, "[db] WARN: db_add_tower prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
     pthread_mutex_unlock(&app->db_lock);
 
@@ -1083,8 +1122,16 @@ int db_toggle_band(AppState *app, int band_id, bool enabled, StrBuf *out_json) {
     if (sqlite3_prepare_v2(app->db, "UPDATE bands_master SET enabled = ? WHERE id = ?;", -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_int(stmt, 1, enabled ? 1 : 0);
         sqlite3_bind_int(stmt, 2, band_id);
-        if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(app->db) > 0) ok = 0;
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_DONE && sqlite3_changes(app->db) > 0) ok = 0;
+        else if (rc != SQLITE_DONE) {
+            fprintf(stderr, "[db] WARN: db_toggle_band step failed: %s\n", sqlite3_errmsg(app->db));
+            fflush(stderr);
+        }
         sqlite3_finalize(stmt);
+    } else {
+        fprintf(stderr, "[db] WARN: db_toggle_band prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
     if (ok == 0 && out_json) {
         const char *q =
@@ -1141,8 +1188,16 @@ int db_add_band(AppState *app, const char *rat, const char *band_name, double dl
         sqlite3_bind_text(stmt, 8, mnc && mnc[0] ? mnc : "10", -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 9, operator_name ? operator_name : "", -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 10, enabled ? 1 : 0);
-        if (sqlite3_step(stmt) == SQLITE_DONE) new_id = (int)sqlite3_last_insert_rowid(app->db);
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_DONE) new_id = (int)sqlite3_last_insert_rowid(app->db);
+        else {
+            fprintf(stderr, "[db] WARN: db_add_band step failed: %s\n", sqlite3_errmsg(app->db));
+            fflush(stderr);
+        }
         sqlite3_finalize(stmt);
+    } else {
+        fprintf(stderr, "[db] WARN: db_add_band prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
     pthread_mutex_unlock(&app->db_lock);
 
@@ -1200,8 +1255,16 @@ int db_add_operator(AppState *app, const char *name, const char *short_name,
         }
         sqlite3_bind_text(stmt, 7, safe_bands, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 8, active ? 1 : 0);
-        if (sqlite3_step(stmt) == SQLITE_DONE) new_id = (int)sqlite3_last_insert_rowid(app->db);
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_DONE) new_id = (int)sqlite3_last_insert_rowid(app->db);
+        else {
+            fprintf(stderr, "[db] WARN: db_add_operator step failed: %s\n", sqlite3_errmsg(app->db));
+            fflush(stderr);
+        }
         sqlite3_finalize(stmt);
+    } else {
+        fprintf(stderr, "[db] WARN: db_add_operator prepare failed: %s\n", sqlite3_errmsg(app->db));
+        fflush(stderr);
     }
     pthread_mutex_unlock(&app->db_lock);
 

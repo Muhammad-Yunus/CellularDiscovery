@@ -16,6 +16,7 @@ typedef struct {
     size_t len;
     size_t cap;
     bool too_large;
+    bool oom;
 } ConnCtx;
 
 typedef struct {
@@ -75,6 +76,8 @@ static const char *mime_for_path(const char *path) {
 static enum MHD_Result serve_static_file(AppState *app, struct MHD_Connection *conn, const char *url) {
     char root_real[PATH_MAX];
     if (!realpath(app->cfg.www_dir, root_real)) {
+        fprintf(stderr, "[http] WARN: www directory not accessible: %s\n", app->cfg.www_dir);
+        fflush(stderr);
         return send_json_error(conn, MHD_HTTP_NOT_FOUND, "www directory not found");
     }
     size_t root_len = strlen(root_real);
@@ -157,7 +160,16 @@ static ssize_t sse_reader(void *cls, uint64_t pos, char *buf, size_t max) {
     db_status_to_json(s->app, &sb);
     sb_append(&sb, "\n\n");
 
-    if (sb.oom || !sb.data || sb.len > max) {
+    if (sb.oom || !sb.data) {
+        fprintf(stderr, "[http] ERROR: SSE /api/stream out of memory while building snapshot\n");
+        fflush(stderr);
+        sb_free(&sb);
+        return MHD_CONTENT_READER_END_WITH_ERROR;
+    }
+    if (sb.len > max) {
+        fprintf(stderr, "[http] ERROR: SSE /api/stream payload overflow (%zu > %zu bytes)\n",
+                sb.len, max);
+        fflush(stderr);
         sb_free(&sb);
         return MHD_CONTENT_READER_END_WITH_ERROR;
     }
@@ -177,8 +189,10 @@ static enum MHD_Result handle_sse_stream(AppState *app, struct MHD_Connection *c
     s->app = app;
 
     struct MHD_Response *resp =
-        MHD_create_response_from_callback(MHD_SIZE_UNKNOWN, 8192, sse_reader, s, sse_free);
+        MHD_create_response_from_callback(MHD_SIZE_UNKNOWN, 16384, sse_reader, s, sse_free);
     if (!resp) {
+        fprintf(stderr, "[http] ERROR: Failed to allocate SSE response object\n");
+        fflush(stderr);
         free(s);
         return MHD_NO;
     }
@@ -278,6 +292,10 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
 
     if (strcmp(url, "/api/status") == 0 && strcmp(method, "GET") == 0) {
         db_status_to_json(app, &sb);
+        if (sb.oom) {
+            fprintf(stderr, "[http] ERROR: OOM serializing GET /api/status\n");
+            fflush(stderr);
+        }
         enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : MHD_HTTP_OK,
                                       sb.oom ? NULL : sb.data, sb.len);
         sb_free(&sb);
@@ -299,7 +317,12 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
             sb_free(&sb);
             return send_json_error(conn, MHD_HTTP_METHOD_NOT_ALLOWED, "Method not allowed");
         }
-        enum MHD_Result r = send_json(conn, status, sb.data, sb.len);
+        if (sb.oom) {
+            fprintf(stderr, "[http] ERROR: OOM serializing %s %s\n", method, url);
+            fflush(stderr);
+        }
+        enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : status,
+                                      sb.oom ? NULL : sb.data, sb.len);
         sb_free(&sb);
         return r;
     }
@@ -387,14 +410,24 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
             sb_free(&sb);
             return send_json_error(conn, MHD_HTTP_NOT_FOUND, "Route not found");
         }
-        enum MHD_Result r = send_json(conn, status, sb.data, sb.len);
+        if (sb.oom) {
+            fprintf(stderr, "[http] ERROR: OOM serializing %s %s\n", method, url);
+            fflush(stderr);
+        }
+        enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : status,
+                                      sb.oom ? NULL : sb.data, sb.len);
         sb_free(&sb);
         return r;
     }
 
     if (strcmp(url, "/api/towers") == 0 && strcmp(method, "GET") == 0) {
         db_towers_to_json(app, 0, &sb);
-        enum MHD_Result r = send_json(conn, MHD_HTTP_OK, sb.data, sb.len);
+        if (sb.oom) {
+            fprintf(stderr, "[http] ERROR: OOM serializing GET /api/towers\n");
+            fflush(stderr);
+        }
+        enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : MHD_HTTP_OK,
+                                      sb.oom ? NULL : sb.data, sb.len);
         sb_free(&sb);
         return r;
     }
@@ -406,7 +439,12 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
         const char *src_q = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "search");
         const char *dr_q  = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "date_range");
         db_scans_to_json(app, mid_q, twr_q, rat_q, src_q, dr_q, &sb);
-        enum MHD_Result r = send_json(conn, MHD_HTTP_OK, sb.data, sb.len);
+        if (sb.oom) {
+            fprintf(stderr, "[http] ERROR: OOM serializing GET /api/scans\n");
+            fflush(stderr);
+        }
+        enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : MHD_HTTP_OK,
+                                      sb.oom ? NULL : sb.data, sb.len);
         sb_free(&sb);
         return r;
     }
@@ -480,6 +518,8 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
             if (strstr(body, "\"logo_url\"") != NULL) {
                 logo = (char *)calloc(1, 350000);
                 if (!logo) {
+                    fprintf(stderr, "[http] ERROR: OOM allocating operator logo buffer (350 KB)\n");
+                    fflush(stderr);
                     sb_free(&sb);
                     return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Out of memory");
                 }
@@ -510,10 +550,17 @@ static enum MHD_Result handle_api(AppState *app, struct MHD_Connection *conn,
     if (strcmp(url, "/api/registry/seed") == 0) {
         if (strcmp(method, "POST") == 0) {
             if (db_seed_regulatory_defaults(app, &sb) == 0) {
-                enum MHD_Result r = send_json(conn, MHD_HTTP_OK, sb.data, sb.len);
+                if (sb.oom) {
+                    fprintf(stderr, "[http] ERROR: OOM serializing POST /api/registry/seed\n");
+                    fflush(stderr);
+                }
+                enum MHD_Result r = send_json(conn, sb.oom ? MHD_HTTP_INTERNAL_SERVER_ERROR : MHD_HTTP_OK,
+                                              sb.oom ? NULL : sb.data, sb.len);
                 sb_free(&sb);
                 return r;
             }
+            fprintf(stderr, "[http] ERROR: POST /api/registry/seed failed\n");
+            fflush(stderr);
             sb_free(&sb);
             return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Failed to seed regulatory master data");
         }
@@ -552,7 +599,7 @@ static enum MHD_Result on_request(void *cls, struct MHD_Connection *conn,
             while (ncap < need) ncap *= 2;
             char *tmp = (char *)realloc(ctx->body, ncap);
             if (!tmp) {
-                ctx->too_large = true;
+                ctx->oom = true;
                 *upload_data_size = 0;
                 return MHD_YES;
             }
@@ -566,7 +613,15 @@ static enum MHD_Result on_request(void *cls, struct MHD_Connection *conn,
         return MHD_YES;
     }
 
+    if (ctx->oom) {
+        fprintf(stderr, "[http] ERROR: Out of memory buffering request body for %s %s\n", method, url);
+        fflush(stderr);
+        return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Out of memory");
+    }
+
     if (ctx->too_large) {
+        fprintf(stderr, "[http] WARN: Rejected oversized payload (>512 KB) for %s %s\n", method, url);
+        fflush(stderr);
         return send_json_error(conn, 413, "Payload exceeds 512 KB limit");
     }
 
@@ -595,7 +650,7 @@ static void on_request_done(void *cls, struct MHD_Connection *conn, void **con_c
 }
 
 struct MHD_Daemon *http_server_start(AppState *app) {
-    return MHD_start_daemon(
+    struct MHD_Daemon *d = MHD_start_daemon(
         MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_THREAD_PER_CONNECTION,
         (uint16_t)app->cfg.http_port,
         NULL, NULL,
@@ -605,6 +660,12 @@ struct MHD_Daemon *http_server_start(AppState *app) {
         MHD_OPTION_CONNECTION_MEMORY_LIMIT, (size_t)(64 * 1024),
         MHD_OPTION_CONNECTION_TIMEOUT, (unsigned int)60,
         MHD_OPTION_END);
+    if (!d) {
+        fprintf(stderr, "[http] ERROR: MHD_start_daemon failed on port %d (port busy or insufficient privileges?)\n",
+                app->cfg.http_port);
+        fflush(stderr);
+    }
+    return d;
 }
 
 void http_server_stop(struct MHD_Daemon *daemon) {

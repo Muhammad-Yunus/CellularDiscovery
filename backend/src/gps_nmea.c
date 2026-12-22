@@ -125,6 +125,7 @@ static void handle_gga(AppState *app, const char *raw_line, char *fields[], int 
     app->gps.satellites = sats;
     app->gps.hdop = (isfinite(hdop) && hdop >= 0.0) ? hdop : 99.9;
 
+    bool prev_fix = app->gps.has_valid_fix;
     if (fix_quality > 0 && ok_lat && ok_lon) {
         app->gps.lat = lat;
         app->gps.lon = lon;
@@ -133,10 +134,19 @@ static void handle_gga(AppState *app, const char *raw_line, char *fields[], int 
         app->gps.last_fix_ms = monotonic_ms();
         str_copy(app->gps.fix_type, sizeof(app->gps.fix_type),
                  (sats >= 4) ? "3D FIX" : "2D FIX");
+        if (!prev_fix) {
+            fprintf(stdout, "[gps] Fix acquired (%s, sats=%d, hdop=%.1f, lat=%.6f, lon=%.6f, alt=%.1fm)\n",
+                    app->gps.fix_type, sats, app->gps.hdop, lat, lon, app->gps.altitude_msl);
+            fflush(stdout);
+        }
     } else {
         app->gps.has_valid_fix = false;
         app->gps.speed_mps = 0.0;
         str_copy(app->gps.fix_type, sizeof(app->gps.fix_type), "NO FIX");
+        if (prev_fix) {
+            fprintf(stderr, "[gps] WARN: Fix lost (GGA quality=%d, sats=%d)\n", fix_quality, sats);
+            fflush(stderr);
+        }
     }
     pthread_mutex_unlock(&app->state_lock);
 }
@@ -217,10 +227,20 @@ void *gps_thread_main(void *arg) {
     app->gps.baud_rate = app->cfg.gps_baud > 0 ? app->cfg.gps_baud : 9600;
     pthread_mutex_unlock(&app->state_lock);
 
+    int64_t last_open_err_ms = 0;
+
     while (atomic_load(&app->running)) {
         int baud = app->cfg.gps_baud > 0 ? app->cfg.gps_baud : probe_bauds[probe_idx % num_probe];
         int fd = open_uart(app->cfg.gps_dev, baud);
         if (fd < 0) {
+            int open_errno = errno;
+            int64_t now_ms = monotonic_ms();
+            if (last_open_err_ms == 0 || (now_ms - last_open_err_ms) >= 30000) {
+                fprintf(stderr, "[gps] WARN: Cannot open UART %s @ %d baud: %s\n",
+                        app->cfg.gps_dev, baud, strerror(open_errno));
+                fflush(stderr);
+                last_open_err_ms = now_ms;
+            }
             pthread_mutex_lock(&app->state_lock);
             app->gps.port_open = false;
             app->gps.has_valid_fix = false;
@@ -230,6 +250,10 @@ void *gps_thread_main(void *arg) {
             for (int w = 0; w < 20 && atomic_load(&app->running); ++w) usleep(100000);
             continue;
         }
+
+        last_open_err_ms = 0;
+        fprintf(stdout, "[gps] UART opened %s @ %d baud\n", app->cfg.gps_dev, baud);
+        fflush(stdout);
 
         pthread_mutex_lock(&app->state_lock);
         app->gps.port_open = true;
@@ -250,6 +274,8 @@ void *gps_thread_main(void *arg) {
 
             if (rv < 0) {
                 if (errno == EINTR) continue;
+                fprintf(stderr, "[gps] WARN: poll(%s) error: %s\n", app->cfg.gps_dev, strerror(errno));
+                fflush(stderr);
                 break;
             }
 
@@ -259,6 +285,8 @@ void *gps_thread_main(void *arg) {
                 app->gps.has_valid_fix = false;
                 app->gps.speed_mps = 0.0;
                 str_copy(app->gps.fix_type, sizeof(app->gps.fix_type), "NO FIX");
+                fprintf(stderr, "[gps] WARN: Fix stale (>6s without valid GGA/RMC) — reset to NO FIX\n");
+                fflush(stderr);
             }
             pthread_mutex_unlock(&app->state_lock);
 
@@ -267,11 +295,18 @@ void *gps_thread_main(void *arg) {
                 if (app->cfg.gps_baud == 0 && !seen_valid_nmea &&
                     (monotonic_ms() - opened_ms > 3500)) {
                     probe_idx++;
+                    int next_baud = probe_bauds[probe_idx % num_probe];
+                    fprintf(stdout, "[gps] No valid NMEA at %d baud after 3.5s — probing %d baud\n",
+                            baud, next_baud);
+                    fflush(stdout);
                     break;
                 }
                 continue;
             }
             if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                fprintf(stderr, "[gps] WARN: UART %s hung up/error (revents=0x%x) — reopening\n",
+                        app->cfg.gps_dev, (unsigned int)pfd.revents);
+                fflush(stderr);
                 break;
             }
 
@@ -279,9 +314,15 @@ void *gps_thread_main(void *arg) {
             ssize_t n = read(fd, buf, sizeof(buf));
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                fprintf(stderr, "[gps] WARN: read(%s) error: %s\n", app->cfg.gps_dev, strerror(errno));
+                fflush(stderr);
                 break;
             }
-            if (n == 0) break;
+            if (n == 0) {
+                fprintf(stderr, "[gps] WARN: UART %s EOF — reopening\n", app->cfg.gps_dev);
+                fflush(stderr);
+                break;
+            }
 
             for (ssize_t i = 0; i < n; ++i) {
                 char c = buf[i];

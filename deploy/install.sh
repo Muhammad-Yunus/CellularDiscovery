@@ -42,6 +42,7 @@ LOG_FILE="/var/log/cellular-discovery-install.log"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUNDLE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MIN_DISK_MB="250"
+BUILD_TMP=""
 
 # ANSI colors (disabled if non-TTY)
 if [[ -t 1 ]]; then
@@ -78,6 +79,9 @@ on_error() {
   local cmd="${2:-unknown}"
   err "Installation failed at line ${line_no} (exit=${exit_code}): ${cmd}"
   err "Full log saved at: ${LOG_FILE}"
+  if [[ -n "${BUILD_TMP:-}" && "$BUILD_TMP" == /tmp/cellular-discovery-build.* ]]; then
+    rm -rf "$BUILD_TMP" 2>/dev/null || true
+  fi
   if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "$SERVICE_NAME" >/dev/null 2>&1; then
     err "Recent service logs (if started):"
     journalctl -u "$SERVICE_NAME" -n 30 --no-pager 2>/dev/null || true
@@ -149,14 +153,56 @@ parse_args() {
     err "Invalid port: '${PORT}' (must be 1..65535)"
     exit 1
   fi
-  if ! [[ "$GPS_BAUD" =~ ^[0-9]+$ ]]; then
-    err "Invalid baud rate: '${GPS_BAUD}'"
+  if ! [[ "$GPS_BAUD" =~ ^(0|4800|9600|19200|38400|57600|115200)$ ]]; then
+    err "Invalid GPS baud rate: '${GPS_BAUD}' (allowed: 0, 4800, 9600, 19200, 38400, 57600, 115200)"
     exit 1
   fi
-  if ! [[ "$PPM" =~ ^-?[0-9]+$ ]]; then
-    err "Invalid PPM correction: '${PPM}'"
+  if ! [[ "$PPM" =~ ^-?[0-9]+$ ]] || (( PPM < -100 || PPM > 100 )); then
+    err "Invalid PPM correction: '${PPM}' (must be -100..100)"
     exit 1
   fi
+  if ! [[ "$RF_MODE" =~ ^(auto|hackrf|rtlsdr)$ ]]; then
+    err "Invalid --rf-mode: '${RF_MODE}' (allowed: auto, hackrf, rtlsdr)"
+    exit 1
+  fi
+  if ! [[ "$NR_MODE" =~ ^(auto|modem|free5gran|off)$ ]]; then
+    err "Invalid --nr-mode: '${NR_MODE}' (allowed: auto, modem, free5gran, off)"
+    exit 1
+  fi
+  if ! [[ "$NR_MODEM_BAUD" =~ ^(9600|19200|38400|57600|115200|230400|460800|921600)$ ]]; then
+    err "Invalid --nr-modem-baud: '${NR_MODEM_BAUD}'"
+    exit 1
+  fi
+  if ! [[ "$SCAN_FRAMES" =~ ^[0-9]+$ ]] || (( SCAN_FRAMES < 20 || SCAN_FRAMES > 2000 )); then
+    err "Invalid --scan-frames: '${SCAN_FRAMES}' (must be 20..2000)"
+    exit 1
+  fi
+  if [[ -n "$SDR_GAIN_DB" ]]; then
+    if ! [[ "$SDR_GAIN_DB" =~ ^[0-9]+(\.[0-9]+)?$ ]] || \
+       ! awk -v g="$SDR_GAIN_DB" 'BEGIN{exit (g>=0 && g<=90)?0:1}'; then
+      err "Invalid --gain-db: '${SDR_GAIN_DB}' (must be 0..90)"
+      exit 1
+    fi
+  fi
+
+  # Guard systemd ExecStart against whitespace, quotes, backslashes, or % specifier injection
+  validate_safe_arg() {
+    local name="$1"
+    local val="$2"
+    [[ -z "$val" ]] && return 0
+    if ! [[ "$val" =~ ^[A-Za-z0-9_./:=,-]+$ ]]; then
+      err "Unsafe characters in ${name}: '${val}' (allowed: A-Z a-z 0-9 _ . / : = , -)"
+      exit 1
+    fi
+  }
+  validate_safe_arg "--prefix" "$PREFIX"
+  validate_safe_arg "--gps-dev" "$GPS_DEV"
+  validate_safe_arg "--sdr-bin" "$SDR_BIN"
+  validate_safe_arg "--sdr-driver" "$SDR_DRIVER"
+  validate_safe_arg "--sdr-args" "$SDR_ARGS"
+  validate_safe_arg "--nr-modem-dev" "$NR_MODEM_DEV"
+  validate_safe_arg "--nr-sdr-bin" "$NR_SDR_BIN"
+  validate_safe_arg "--nr-cfg" "$NR_CFG_PATH"
 }
 
 check_root_and_env() {
@@ -330,15 +376,15 @@ select_or_build_binary() {
     fi
 
     info "Compiling cellular_discovery_d natively from backend/ source for ${ARCH}..."
-    local build_tmp="/tmp/cellular-discovery-build.$$"
-    rm -rf "$build_tmp"
-    cp -r "${BUNDLE_ROOT}/backend" "$build_tmp"
+    BUILD_TMP="/tmp/cellular-discovery-build.$$"
+    rm -rf "$BUILD_TMP"
+    cp -r "${BUNDLE_ROOT}/backend" "$BUILD_TMP"
     (
-      cd "$build_tmp"
+      cd "$BUILD_TMP"
       make clean
       make -j"$(nproc 2>/dev/null || echo 1)"
     )
-    SELECTED_BIN="${build_tmp}/cellular_discovery_d"
+    SELECTED_BIN="${BUILD_TMP}/cellular_discovery_d"
     if [[ ! -x "$SELECTED_BIN" ]]; then
       err "Native compilation did not produce executable binary."
       exit 1
@@ -629,9 +675,20 @@ verify_installation() {
   ok "REST API /api/status is responding."
 
   # Trigger idempotent Indonesian master data seed (safe even on pre-existing DBs)
-  local seed_resp
-  seed_resp="$(curl -fsS --max-time 5 -X POST "http://127.0.0.1:${PORT}/api/registry/seed")"
-  info "Registry seed response: ${seed_resp}"
+  local seed_resp=""
+  local seed_ok="0"
+  for attempt in 1 2 3; do
+    if seed_resp="$(curl -fsS --max-time 5 -X POST "http://127.0.0.1:${PORT}/api/registry/seed" 2>/dev/null)"; then
+      seed_ok="1"
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$seed_ok" == "1" ]]; then
+    info "Registry seed response: ${seed_resp}"
+  else
+    warn "POST /api/registry/seed failed after 3 attempts — retry manually once daemon settles."
+  fi
 
   # Verify frontend index.html is served
   if curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/" | grep -qi "html"; then

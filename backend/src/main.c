@@ -1,11 +1,49 @@
 #include "daemon.h"
 
+#include <errno.h>
 #include <getopt.h>
+#include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
+
+static bool parse_int_arg(const char *s, int *out) {
+    if (!s || !s[0] || !out) return false;
+    errno = 0;
+    char *endptr = NULL;
+    long v = strtol(s, &endptr, 10);
+    if (errno != 0 || endptr == s || *endptr != '\0' || v < INT_MIN || v > INT_MAX) {
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
+static bool parse_double_arg(const char *s, double *out) {
+    if (!s || !s[0] || !out) return false;
+    errno = 0;
+    char *endptr = NULL;
+    double v = strtod(s, &endptr);
+    if (errno != 0 || endptr == s || *endptr != '\0' || !isfinite(v)) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool is_valid_gps_baud(int baud) {
+    return baud == 0 || baud == 4800 || baud == 9600 || baud == 19200 ||
+           baud == 38400 || baud == 57600 || baud == 115200;
+}
+
+static bool is_valid_modem_baud(int baud) {
+    return baud == 9600 || baud == 19200 || baud == 38400 || baud == 57600 ||
+           baud == 115200 || baud == 230400 || baud == 460800 || baud == 921600;
+}
 
 static volatile sig_atomic_t g_stop_requested = 0;
 
@@ -62,25 +100,75 @@ int main(int argc, char **argv) {
     int opt;
     while ((opt = getopt(argc, argv, "p:w:d:g:b:s:M:D:A:G:N:P:SR:U:B:F:C:h")) != -1) {
         switch (opt) {
-            case 'p': app.cfg.http_port = atoi(optarg); break;
+            case 'p':
+                if (!parse_int_arg(optarg, &app.cfg.http_port)) {
+                    fprintf(stderr, "[main] Invalid port value: '%s'\n", optarg);
+                    return 1;
+                }
+                break;
             case 'w': str_copy(app.cfg.www_dir, sizeof(app.cfg.www_dir), optarg); break;
             case 'd': str_copy(app.cfg.db_path, sizeof(app.cfg.db_path), optarg); break;
             case 'g': str_copy(app.cfg.gps_dev, sizeof(app.cfg.gps_dev), optarg); break;
-            case 'b': app.cfg.gps_baud = atoi(optarg); break;
+            case 'b':
+                if (!parse_int_arg(optarg, &app.cfg.gps_baud) || !is_valid_gps_baud(app.cfg.gps_baud)) {
+                    fprintf(stderr, "[main] WARN: Unsupported GPS baud '%s' — using auto-probe (0)\n", optarg);
+                    app.cfg.gps_baud = CD_DEFAULT_GPS_BAUD;
+                }
+                break;
             case 's': str_copy(app.cfg.sdr_bin, sizeof(app.cfg.sdr_bin), optarg); break;
-            case 'M': app.cfg.rf_mode = rf_parse_mode(optarg); break;
+            case 'M':
+                if (strcasecmp(optarg, "auto") != 0 && strcasecmp(optarg, "hackrf") != 0 &&
+                    strcasecmp(optarg, "rtlsdr") != 0 && strcasecmp(optarg, "rtl-sdr") != 0) {
+                    fprintf(stderr, "[main] WARN: Unknown RF mode '%s' — defaulting to 'auto'\n", optarg);
+                }
+                app.cfg.rf_mode = rf_parse_mode(optarg);
+                break;
             case 'D': str_copy(app.cfg.sdr_device, sizeof(app.cfg.sdr_device), optarg); break;
             case 'A': str_copy(app.cfg.sdr_args, sizeof(app.cfg.sdr_args), optarg); break;
-            case 'G':
-                app.cfg.sdr_gain_db = atof(optarg);
-                app.cfg.has_gain_override = true;
+            case 'G': {
+                double g = 0.0;
+                if (!parse_double_arg(optarg, &g) || g < 0.0 || g > 90.0) {
+                    fprintf(stderr, "[main] WARN: Invalid RF gain '%s' (must be 0..90 dB) — using auto-tuned per-SDR gain\n", optarg);
+                    app.cfg.has_gain_override = false;
+                    app.cfg.sdr_gain_db = CD_DEFAULT_SDR_GAIN_DB;
+                } else {
+                    app.cfg.sdr_gain_db = g;
+                    app.cfg.has_gain_override = true;
+                }
                 break;
-            case 'N': app.cfg.scan_frames = atoi(optarg); break;
-            case 'P': app.cfg.ppm_correction = atoi(optarg); break;
+            }
+            case 'N':
+                if (!parse_int_arg(optarg, &app.cfg.scan_frames) ||
+                    app.cfg.scan_frames < 20 || app.cfg.scan_frames > 2000) {
+                    fprintf(stderr, "[main] WARN: Invalid scan frames '%s' (must be 20..2000) — using %d\n",
+                            optarg, CD_DEFAULT_SCAN_FRAMES);
+                    app.cfg.scan_frames = CD_DEFAULT_SCAN_FRAMES;
+                }
+                break;
+            case 'P':
+                if (!parse_int_arg(optarg, &app.cfg.ppm_correction) ||
+                    app.cfg.ppm_correction < -100 || app.cfg.ppm_correction > 100) {
+                    fprintf(stderr, "[main] WARN: Invalid PPM correction '%s' — using 2\n", optarg);
+                    app.cfg.ppm_correction = 2;
+                }
+                break;
             case 'S': app.cfg.enable_sib1_burst = true; break;
-            case 'R': app.cfg.nr_mode = nr_parse_mode(optarg); break;
+            case 'R':
+                if (strcasecmp(optarg, "auto") != 0 && strcasecmp(optarg, "modem") != 0 &&
+                    strcasecmp(optarg, "at") != 0 && strcasecmp(optarg, "free5gran") != 0 &&
+                    strcasecmp(optarg, "sdr") != 0 && strcasecmp(optarg, "off") != 0 &&
+                    strcasecmp(optarg, "none") != 0) {
+                    fprintf(stderr, "[main] WARN: Unknown 5G NR mode '%s' — defaulting to 'auto'\n", optarg);
+                }
+                app.cfg.nr_mode = nr_parse_mode(optarg);
+                break;
             case 'U': str_copy(app.cfg.nr_modem_dev, sizeof(app.cfg.nr_modem_dev), optarg); break;
-            case 'B': app.cfg.nr_modem_baud = atoi(optarg); break;
+            case 'B':
+                if (!parse_int_arg(optarg, &app.cfg.nr_modem_baud) || !is_valid_modem_baud(app.cfg.nr_modem_baud)) {
+                    fprintf(stderr, "[main] WARN: Unsupported 5G modem baud '%s' — using 115200\n", optarg);
+                    app.cfg.nr_modem_baud = 115200;
+                }
+                break;
             case 'F': str_copy(app.cfg.nr_sdr_bin, sizeof(app.cfg.nr_sdr_bin), optarg); break;
             case 'C': str_copy(app.cfg.nr_cfg_path, sizeof(app.cfg.nr_cfg_path), optarg); break;
             case 'h':
@@ -90,16 +178,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (app.cfg.has_gain_override && (app.cfg.sdr_gain_db < 0.0 || app.cfg.sdr_gain_db > 90.0)) {
-        app.cfg.has_gain_override = false;
-        app.cfg.sdr_gain_db = CD_DEFAULT_SDR_GAIN_DB;
-    }
-    if (app.cfg.scan_frames < 20 || app.cfg.scan_frames > 2000) {
-        app.cfg.scan_frames = CD_DEFAULT_SCAN_FRAMES;
-    }
-
     if (app.cfg.http_port <= 0 || app.cfg.http_port > 65535) {
-        fprintf(stderr, "[main] Invalid port: %d\n", app.cfg.http_port);
+        fprintf(stderr, "[main] Invalid port: %d (must be 1..65535)\n", app.cfg.http_port);
         return 1;
     }
 
@@ -112,18 +192,32 @@ int main(int argc, char **argv) {
 
     if (db_open_and_init(&app) != 0) {
         fprintf(stderr, "[main] Database initialization failed\n");
+        pthread_mutex_destroy(&app.state_lock);
+        pthread_mutex_destroy(&app.db_lock);
         return 1;
     }
 
-    if (app.cfg.nr_modem_baud <= 0) {
-        app.cfg.nr_modem_baud = 115200;
+    char gain_buf[24];
+    if (app.cfg.has_gain_override) {
+        snprintf(gain_buf, sizeof(gain_buf), "%.1fdB", app.cfg.sdr_gain_db);
+    } else {
+        str_copy(gain_buf, sizeof(gain_buf), "auto");
     }
 
     fprintf(stdout,
-            "[main] cellular_discovery_d starting on port %d (www=%s, db=%s, gps=%s, sdr=%s, rf_mode=%s, nr_mode=%s)\n",
+            "[main] cellular_discovery_d starting port=%d www=%s db=%s gps=%s(baud=%d) "
+            "sdr=%s rf_mode=%s gain=%s frames=%d ppm=%d sib1_retry=%s "
+            "nr_mode=%s nr_dev=%s(baud=%d) nr_bin=%s nr_cfg=%s\n",
             app.cfg.http_port, app.cfg.www_dir, app.cfg.db_path,
-            app.cfg.gps_dev, app.cfg.sdr_bin, rf_mode_name(app.cfg.rf_mode),
-            nr_mode_name(app.cfg.nr_mode));
+            app.cfg.gps_dev, app.cfg.gps_baud,
+            app.cfg.sdr_bin, rf_mode_name(app.cfg.rf_mode), gain_buf,
+            app.cfg.scan_frames, app.cfg.ppm_correction,
+            app.cfg.enable_sib1_burst ? "on" : "off",
+            nr_mode_name(app.cfg.nr_mode),
+            app.cfg.nr_modem_dev[0] ? app.cfg.nr_modem_dev : "auto",
+            app.cfg.nr_modem_baud,
+            app.cfg.nr_sdr_bin,
+            app.cfg.nr_cfg_path[0] ? app.cfg.nr_cfg_path : "-");
     fflush(stdout);
 
     bool gps_started = (pthread_create(&app.gps_thread, NULL, gps_thread_main, &app) == 0);

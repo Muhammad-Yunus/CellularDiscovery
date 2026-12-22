@@ -21,6 +21,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+  echo "Invalid port: '${PORT}' (must be 1..65535)" >&2
+  exit 1
+fi
+
 pass() { printf "  [PASS] %s\n" "$*"; }
 warn() { printf "  [WARN] %s\n" "$*"; }
 fail() { printf "  [FAIL] %s\n" "$*"; FAILURES=$((FAILURES + 1)); }
@@ -46,13 +51,22 @@ if command -v curl >/dev/null 2>&1; then
   STATUS_JSON="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/status" 2>/dev/null || true)"
   if [[ -n "$STATUS_JSON" ]]; then
     pass "GET /api/status reachable on port ${PORT}"
+    if printf '%s' "$STATUS_JSON" | grep -q '"nr":{'; then
+      NR_BLOCK="$(printf '%s' "$STATUS_JSON" | grep -oE '"nr":\{[^}]*\}' | head -n1 || true)"
+      NR_ENG="$(printf '%s' "$NR_BLOCK" | grep -oE '"engine":"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
+      NR_MODE="$(printf '%s' "$NR_BLOCK" | grep -oE '"mode":"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
+      NR_AVAIL="$(printf '%s' "$NR_BLOCK" | grep -oE '"available":(true|false)' | head -n1 | cut -d':' -f2 || true)"
+      pass "5G NR status: mode=${NR_MODE:-unknown} engine=${NR_ENG:-none} available=${NR_AVAIL:-false}"
+    else
+      warn "GET /api/status missing 'nr' telemetry block (older binary?)"
+    fi
   else
     fail "GET /api/status unreachable on http://127.0.0.1:${PORT}"
   fi
 
   OPS_JSON="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/operators" 2>/dev/null || true)"
   if [[ -n "$OPS_JSON" ]]; then
-    OP_COUNT="$(printf '%s' "$OPS_JSON" | grep -o '"mcc"' | wc -l | tr -d ' ')"
+    OP_COUNT="$( (printf '%s' "$OPS_JSON" | grep -o '"mcc"' || true) | wc -l | tr -d ' ')"
     if (( OP_COUNT >= 6 )); then
       pass "GET /api/operators returned ${OP_COUNT} operator(s)"
     else
@@ -64,7 +78,7 @@ if command -v curl >/dev/null 2>&1; then
 
   BANDS_JSON="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/bands" 2>/dev/null || true)"
   if [[ -n "$BANDS_JSON" ]]; then
-    BAND_COUNT="$(printf '%s' "$BANDS_JSON" | grep -o '"band_name"' | wc -l | tr -d ' ')"
+    BAND_COUNT="$( (printf '%s' "$BANDS_JSON" | grep -o '"band_name"' || true) | wc -l | tr -d ' ')"
     pass "GET /api/bands returned ${BAND_COUNT} band(s)"
   else
     fail "GET /api/bands failed"
