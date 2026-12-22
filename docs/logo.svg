@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Cellular Discovery Logo">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#090D16" />
+    </linearGradient>
+    <linearGradient id="waveL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C5F868" />
+      <stop offset="100%" stop-color="#4ADE80" />
+    </linearGradient>
+    <linearGradient id="waveR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+  </defs>
+
+  <rect width="128" height="128" rx="28" fill="url(#bg)" />
+  <rect x="1" y="1" width="126" height="126" rx="27" fill="none" stroke="#1E293B" stroke-width="2" />
+
+  <!-- Subtle RF grid rings -->
+  <circle cx="64" cy="48" r="18" fill="none" stroke="#1E293B" stroke-width="0.75" opacity="0.6" />
+  <circle cx="64" cy="48" r="32" fill="none" stroke="#1E293B" stroke-width="0.75" opacity="0.45" />
+  <circle cx="64" cy="48" r="46" fill="none" stroke="#1E293B" stroke-width="0.75" opacity="0.3" />
+
+  <!-- Left lime-green arcs -->
+  <g fill="none" stroke="url(#waveL)" stroke-width="4.5" stroke-linecap="round">
+    <path d="M51 35 A18 18 0 0 0 51 61" />
+    <path d="M41 25 A32 32 0 0 0 41 71" />
+    <path d="M31 15 A46 46 0 0 0 31 81" />
+  </g>
+
+  <!-- Right teal-cyan arcs -->
+  <g fill="none" stroke="url(#waveR)" stroke-width="4.5" stroke-linecap="round">
+    <path d="M77 35 A18 18 0 0 1 77 61" />
+    <path d="M87 25 A32 32 0 0 1 87 71" />
+    <path d="M97 15 A46 46 0 0 1 97 81" />
+  </g>
+
+  <!-- Minimal centered cellular tower -->
+  <g fill="none" stroke="#E2E8F0" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M64 54 L47 109" />
+    <path d="M64 54 L81 109" />
+    <path d="M56 79 L72 79" />
+    <path d="M52 94 L76 94" />
+    <path d="M56 79 L76 94" />
+    <path d="M72 79 L52 94" />
+  </g>
+  <circle cx="64" cy="48" r="6" fill="#C5F868" />
+</svg>

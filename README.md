@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.jpg" alt="Cellular Discovery Banner" width="100%" />
+  <img src="docs/logo.svg" alt="Cellular Discovery Logo" width="96" height="96" />
 </p>
 
 <h1 align="center">Cellular Discovery</h1>
@@ -42,17 +42,35 @@
 
 ## Screenshots
 
+<p align="center">
+  <img src="docs/dashboard.png" alt="Cellular Discovery Live GIS Dashboard" width="100%" />
+  <br />
+  <sub><strong>Live GIS Dashboard</strong> — Peta interaktif Leaflet, status geofence, filter RAT (4G LTE / 5G NR), dan indikator kesiapan GPS/SDR real-time.</sub>
+</p>
+
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/dashboard.png" alt="Cellular Discovery Dashboard" />
-      <br />
-      <sub><strong>Live GIS Dashboard</strong> — Peta interaktif Leaflet, status geofence, metrik RSRP/RSRQ, EARFCN, PCI, dan status SDR real-time.</sub>
-    </td>
-    <td align="center" width="50%">
       <img src="docs/scan-history.png" alt="Cellular Discovery Scan History" />
       <br />
-      <sub><strong>Scan History &amp; Export</strong> — Riwayat pengukuran terfilter per RAT/misi/tower/operator dengan ekspor CSV dan GeoJSON.</sub>
+      <sub><strong>Scan History &amp; Export</strong> — Riwayat pengukuran terfilter per RAT, misi, tower, dan waktu dengan ekspor CSV &amp; GeoJSON.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/mission-planner.png" alt="Cellular Discovery Mission Planner" />
+      <br />
+      <sub><strong>Mission Planner</strong> — Pengelolaan misi survei multi-tower, status operasi, dan filter band 4G LTE / 5G NR.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/registry.png" alt="Operators & Frequency Bands Registry" />
+      <br />
+      <sub><strong>Operators &amp; Frequency Bands Registry</strong> — Master direktori PLMN Indonesia (MCC 510) dan toggle band 4G LTE / 5G NR aktif.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/device-monitoring.png" alt="Device Monitoring" />
+      <br />
+      <sub><strong>Device Monitoring</strong> — Telemetri langsung u-blox NEO-M8N GPS (UART0), dongle SDR, dan kesehatan sistem Raspberry Pi.</sub>
     </td>
   </tr>
 </table>
@@ -90,9 +108,12 @@
 │   ├── uninstall.sh               # Uninstaller aman (default menyimpan database SQLite)
 │   └── README.md                  # Panduan operasional bundle rilis
 ├── docs/                          # Dokumentasi visual & screenshot aplikasi
-│   ├── banner.jpg
+│   ├── logo.svg
 │   ├── dashboard.png
-│   └── scan-history.png
+│   ├── scan-history.png
+│   ├── mission-planner.png
+│   ├── registry.png
+│   └── device-monitoring.png
 ├── public/
 │   └── assets/
 │       └── operators/             # 6 logo resmi operator seluler Indonesia (di-track git)
